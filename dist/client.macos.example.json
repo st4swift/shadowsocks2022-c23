@@ -1,0 +1,31 @@
+{
+  "log_level": "info",
+  "server": "YOUR_DEBIAN13_SERVER_IP",
+  "server_port": 8389,
+  "method": "2022-blake3-aes-256-gcm",
+  "password": "REPLACE_WITH_32_BYTE_BASE64_PSK_44_CHARS===",
+  "timeout": 300,
+  "udp_timeout": 60,
+  "socks5": {
+    "enabled": true,
+    "listen_addr": "127.0.0.1",
+    "listen_port": 1080
+  },
+  "tun": {
+    "enabled": true,
+    "name": "utun",
+    "ipv4": "198.18.0.1",
+    "peer_ipv4": "198.18.0.2",
+    "netmask": "255.255.0.0",
+    "mtu": 1500,
+    "auto_route": true,
+    "dns_server": "1.1.1.1",
+    "bypass_cidrs": [
+      "127.0.0.0/8",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "169.254.0.0/16"
+    ]
+  }
+}

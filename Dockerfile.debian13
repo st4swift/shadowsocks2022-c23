@@ -1,0 +1,64 @@
+# syntax=docker/dockerfile:1
+FROM debian:13 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    make \
+    pkg-config \
+    libssl-dev \
+    zlib1g-dev \
+    libzstd-dev \
+    binutils \
+    file \
+    python3 \
+    python3-cryptography \
+    python3-nacl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Makefile ./
+COPY include ./include
+COPY src ./src
+COPY tests ./tests
+COPY configs ./configs
+
+# 1. Print toolchain versions for build traceability
+RUN gcc --version && ldd --version | head -n 1 && pkg-config --modversion libcrypto
+
+# 2. Verify exact -std=c23 -Wall -Wextra -pedantic -Werror on every translation unit
+RUN make CC=gcc check-pedantic
+
+# 3. Run C23 unit tests and live server integration test with ASan + UBSan
+RUN make CC=gcc test-asan
+
+# 3. Build hardened dynamic-OpenSSL and static-OpenSSL binaries
+RUN make CC=gcc release release-static-ssl
+
+# 4. Run independent Python SIP022 multi-port TCP+UDP integration tests on BOTH binaries
+RUN make test-integration
+
+# 5. Strip binaries, collect ELF/hardening reports, and generate SHA256SUMS
+RUN mkdir -p /out && \
+    cp build/ss2022-server /out/ss2022-server-debian13-amd64 && \
+    cp build/ss2022-server-static-ssl /out/ss2022-server-debian13-amd64-static-ssl && \
+    strip --strip-unneeded /out/ss2022-server-debian13-amd64 /out/ss2022-server-debian13-amd64-static-ssl && \
+    cp configs/config.example.json /out/config.example.json && \
+    cp configs/ss2022-server.service /out/ss2022-server.service && \
+    (cd /out && sha256sum ss2022-server-debian13-amd64 ss2022-server-debian13-amd64-static-ssl > SHA256SUMS) && \
+    file /out/ss2022-server-debian13-amd64 /out/ss2022-server-debian13-amd64-static-ssl && \
+    echo "=== ldd dynamic ===" && ldd /out/ss2022-server-debian13-amd64 && \
+    echo "=== ldd static-ssl ===" && ldd /out/ss2022-server-debian13-amd64-static-ssl && \
+    echo "=== hardening check ===" && \
+    for b in /out/ss2022-server-debian13-amd64 /out/ss2022-server-debian13-amd64-static-ssl; do \
+        echo "--- $b ---"; \
+        readelf -h "$b" | grep -E "Machine:|Type:"; \
+        readelf -lW "$b" | grep -E "GNU_RELRO|GNU_STACK"; \
+        readelf -d "$b" | grep -E "BIND_NOW|FLAGS"; \
+        readelf -n "$b" | grep -E "x86 feature:"; \
+        nm -D "$b" | grep -E "stack_chk_fail" || true; \
+    done
+
+FROM scratch AS export
+COPY --from=builder /out/ /
