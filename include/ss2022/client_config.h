@@ -35,6 +35,8 @@ typedef struct {
     uint16_t tun_mtu;
     bool tun_auto_route;
     char tun_dns_server[32];
+    char tun_bypass_gateway[32];
+    char tun_bypass_gateway6[64];
     char bypass_cidrs[SS_MAX_BYPASS_CIDRS][48];
     size_t bypass_cidr_count;
 } ss_client_config_t;

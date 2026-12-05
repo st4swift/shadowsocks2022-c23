@@ -144,7 +144,7 @@ macos-test: macos-check-pedantic macos-universal | $(BUILD_DIR)
 	$(MACOS_CC) $(MACOS_CFLAGS_ASAN) $(CORE_SRCS) tests/test_crypto.c -o $(BUILD_DIR)/test_crypto_macos
 	$(MACOS_CC) $(MACOS_CFLAGS_ASAN) $(CORE_SRCS) tests/test_protocol.c -o $(BUILD_DIR)/test_protocol_macos
 	$(MACOS_CC) $(MACOS_CFLAGS_ASAN) $(CORE_SRCS) tests/test_config.c -o $(BUILD_DIR)/test_config_macos
-	$(MACOS_CC) $(MACOS_CFLAGS_ASAN) $(CORE_SRCS) src/client_config.c src/tun_stack.c tests/test_tun_stack.c -o $(BUILD_DIR)/test_tun_stack_macos
+	$(MACOS_CC) $(MACOS_CFLAGS_ASAN) $(CORE_SRCS) src/client_config.c src/utun_macos.c src/tun_stack.c tests/test_tun_stack.c -o $(BUILD_DIR)/test_tun_stack_macos
 	$(MACOS_CC) $(MACOS_CFLAGS_ASAN) $(CLIENT_SRCS) -o $(BUILD_DIR)/ss2022-client-asan
 	$(MACOS_CC) $(MACOS_CFLAGS_REL) $(CORE_SRCS) src/tun_stack.c tests/test_macos_e2e.c -o $(BUILD_DIR)/test_macos_e2e -lpthread
 	./$(BUILD_DIR)/test_crypto_macos

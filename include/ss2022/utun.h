@@ -30,9 +30,16 @@ typedef struct {
                                          uint16_t mtu);
 
 [[nodiscard]] ss_err_t ss_utun_detect_default_route(bool ipv6,
+                                                    const char *preferred_if,
                                                     char *ifname_out, size_t ifname_cap,
                                                     char *gw_out, size_t gw_cap,
                                                     unsigned int *ifindex_out);
+
+[[nodiscard]] bool ss_utun_parse_netstat_default(const char *netstat_output,
+                                                 bool ipv6,
+                                                 const char *preferred_if,
+                                                 char *ifname_out, size_t ifname_cap,
+                                                 char *gw_out, size_t gw_cap);
 
 [[nodiscard]] ss_err_t ss_utun_setup_routes(ss_utun_t *tun,
                                             const char *server_ip,

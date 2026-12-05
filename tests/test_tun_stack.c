@@ -1,6 +1,7 @@
 #include "ss2022/client_config.h"
 #include "ss2022/protocol.h"
 #include "ss2022/tun_stack.h"
+#include "ss2022/utun.h"
 
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -333,10 +334,97 @@ static void test_client_config_and_sip022_codec(void) {
     ss_client_config_free(&cfg);
 }
 
+static void test_bypass_gateway_config_and_netstat_parser(void) {
+    static constexpr char valid_json[] =
+        "{"
+        "  \"server\": \"2001:db8::1\","
+        "  \"server_port\": 8389,"
+        "  \"method\": \"2022-blake3-aes-256-gcm\","
+        "  \"password\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\","
+        "  \"bind_interface\": \"en0\","
+        "  \"tun\": {"
+        "    \"enabled\": true,"
+        "    \"bypass_gateway\": \"192.168.1.1\","
+        "    \"bypass_gateway6\": \"fe80::1%en0\","
+        "    \"bypass_cidrs\": [\"154.17.3.228/32\"]"
+        "  }"
+        "}";
+    ss_client_config_t cfg = {};
+    char err[256] = {};
+    CHECK(ss_client_config_load_json(valid_json, sizeof(valid_json) - 1, &cfg, err, sizeof(err)) == SS_OK);
+    CHECK(strcmp(cfg.bind_interface, "en0") == 0);
+    CHECK(strcmp(cfg.tun_bypass_gateway, "192.168.1.1") == 0);
+    CHECK(strcmp(cfg.tun_bypass_gateway6, "fe80::1%en0") == 0);
+    CHECK(cfg.bypass_cidr_count == 1 && strcmp(cfg.bypass_cidrs[0], "154.17.3.228/32") == 0);
+    ss_client_config_free(&cfg);
+
+    static constexpr char empty_gw_json[] =
+        "{"
+        "  \"server\": \"2001:db8::1\","
+        "  \"server_port\": 8389,"
+        "  \"method\": \"2022-blake3-aes-256-gcm\","
+        "  \"password\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\","
+        "  \"bind_interface\": \"\","
+        "  \"tun\": {\"enabled\": true, \"bypass_gateway\": \"\", \"bypass_gateway6\": \"\"}"
+        "}";
+    CHECK(ss_client_config_load_json(empty_gw_json, sizeof(empty_gw_json) - 1, &cfg, err, sizeof(err)) == SS_OK);
+    CHECK(cfg.bind_interface[0] == '\0' && cfg.tun_bypass_gateway[0] == '\0' && cfg.tun_bypass_gateway6[0] == '\0');
+    ss_client_config_free(&cfg);
+
+    static constexpr char bad_gw4_json[] =
+        "{"
+        "  \"server\": \"2001:db8::1\","
+        "  \"server_port\": 8389,"
+        "  \"method\": \"2022-blake3-aes-256-gcm\","
+        "  \"password\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\","
+        "  \"tun\": {\"enabled\": true, \"bypass_gateway\": \"not-an-ip\"}"
+        "}";
+    CHECK(ss_client_config_load_json(bad_gw4_json, sizeof(bad_gw4_json) - 1, &cfg, err, sizeof(err)) != SS_OK);
+
+    static constexpr char bad_gw6_json[] =
+        "{"
+        "  \"server\": \"2001:db8::1\","
+        "  \"server_port\": 8389,"
+        "  \"method\": \"2022-blake3-aes-256-gcm\","
+        "  \"password\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\","
+        "  \"tun\": {\"enabled\": true, \"bypass_gateway6\": \"fe80::1%\"}"
+        "}";
+    CHECK(ss_client_config_load_json(bad_gw6_json, sizeof(bad_gw6_json) - 1, &cfg, err, sizeof(err)) != SS_OK);
+
+    static constexpr char sample_v4_netstat[] =
+        "Routing tables\n"
+        "\n"
+        "Internet:\n"
+        "Destination        Gateway            Flags               Netif Expire\n"
+        "default            link#24            UCSg               utun10       \n"
+        "default            192.168.1.1        UGScIg                en0       \n"
+        "default            10.0.0.1           UGScIg                en5       \n"
+        "127                127.0.0.1          UCS                   lo0       \n";
+    char ifn[32] = {};
+    char gw[64] = {};
+    CHECK(ss_utun_parse_netstat_default(sample_v4_netstat, false, nullptr,
+                                        ifn, sizeof(ifn), gw, sizeof(gw)));
+    CHECK(strcmp(ifn, "en0") == 0 && strcmp(gw, "192.168.1.1") == 0);
+
+    CHECK(ss_utun_parse_netstat_default(sample_v4_netstat, false, "en5",
+                                        ifn, sizeof(ifn), gw, sizeof(gw)));
+    CHECK(strcmp(ifn, "en5") == 0 && strcmp(gw, "10.0.0.1") == 0);
+
+    static constexpr char sample_v6_netstat[] =
+        "Internet6:\n"
+        "Destination                             Gateway                         Flags         Netif Expire\n"
+        "default                                 link#24                         UGScg        utun10\n"
+        "default                                 fe80::1%en0                     UGcIg           en0\n";
+    CHECK(ss_utun_parse_netstat_default(sample_v6_netstat, true, nullptr,
+                                        ifn, sizeof(ifn), gw, sizeof(gw)));
+    CHECK(strcmp(ifn, "en0") == 0 && strcmp(gw, "fe80::1%en0") == 0);
+}
+
 int main(void) {
     test_tun_ipv4_ooo_zwp_reuse();
     test_tun_ipv6_tcp_udp_icmpv6();
     test_client_config_and_sip022_codec();
+    test_bypass_gateway_config_and_netstat_parser();
     printf("test_tun_stack: ALL PASSED\n");
     return EXIT_SUCCESS;
 }

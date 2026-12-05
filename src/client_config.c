@@ -24,6 +24,34 @@ static bool valid_ip(const char *s) {
     return inet_pton(AF_INET, s, &a4) == 1 || inet_pton(AF_INET6, s, &a6) == 1;
 }
 
+static bool valid_ipv6_gw(const char *s) {
+    if (s == nullptr || s[0] == '\0') {
+        return false;
+    }
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            return false;
+        }
+    }
+    const char *pct = strchr(s, '%');
+    if (pct != nullptr) {
+        if (pct == s || pct[1] == '\0') {
+            return false;
+        }
+        size_t ip_len = (size_t)(pct - s);
+        if (ip_len >= INET6_ADDRSTRLEN) {
+            return false;
+        }
+        char base[INET6_ADDRSTRLEN];
+        memcpy(base, s, ip_len);
+        base[ip_len] = '\0';
+        struct in6_addr a6;
+        return inet_pton(AF_INET6, base, &a6) == 1;
+    }
+    struct in6_addr a6;
+    return inet_pton(AF_INET6, s, &a6) == 1;
+}
+
 ss_err_t ss_client_config_load_json(const char *json_text, size_t json_len,
                                     ss_client_config_t *out,
                                     char *err_buf, size_t err_cap) {
@@ -266,6 +294,28 @@ ss_err_t ss_client_config_load_json(const char *json_text, size_t json_len,
                 goto fail;
             }
             memcpy(out->tun_dns_server, j_dns->str.ptr, j_dns->str.len + 1);
+        }
+        const ss_json_t *j_bgw = ss_json_obj_get(j_tun, "bypass_gateway");
+        if (j_bgw != nullptr) {
+            if (j_bgw->type != SS_JSON_STRING || j_bgw->str.len >= sizeof(out->tun_bypass_gateway) ||
+                (j_bgw->str.len > 0 && !valid_ipv4(j_bgw->str.ptr))) {
+                ccfg_err(err_buf, err_cap, "invalid 'tun.bypass_gateway'");
+                goto fail;
+            }
+            if (j_bgw->str.len > 0) {
+                memcpy(out->tun_bypass_gateway, j_bgw->str.ptr, j_bgw->str.len + 1);
+            }
+        }
+        const ss_json_t *j_bgw6 = ss_json_obj_get(j_tun, "bypass_gateway6");
+        if (j_bgw6 != nullptr) {
+            if (j_bgw6->type != SS_JSON_STRING || j_bgw6->str.len >= sizeof(out->tun_bypass_gateway6) ||
+                (j_bgw6->str.len > 0 && !valid_ipv6_gw(j_bgw6->str.ptr))) {
+                ccfg_err(err_buf, err_cap, "invalid 'tun.bypass_gateway6'");
+                goto fail;
+            }
+            if (j_bgw6->str.len > 0) {
+                memcpy(out->tun_bypass_gateway6, j_bgw6->str.ptr, j_bgw6->str.len + 1);
+            }
         }
         const ss_json_t *j_bp = ss_json_obj_get(j_tun, "bypass_cidrs");
         if (j_bp != nullptr) {

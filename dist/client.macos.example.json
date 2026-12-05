@@ -4,6 +4,7 @@
   "server_port": 8389,
   "method": "2022-blake3-aes-256-gcm",
   "password": "REPLACE_WITH_32_BYTE_BASE64_PSK_44_CHARS===",
+  "bind_interface": "",
   "timeout": 300,
   "udp_timeout": 60,
   "socks5": {
@@ -22,6 +23,7 @@
     "mtu": 1360,
     "auto_route": true,
     "dns_server": "1.1.1.1",
+    "bypass_gateway": "",
     "bypass_cidrs": [
       "127.0.0.0/8",
       "10.0.0.0/8",

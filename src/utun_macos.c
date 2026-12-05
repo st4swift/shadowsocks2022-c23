@@ -177,17 +177,62 @@ ss_err_t ss_utun_configure(ss_utun_t *tun,
     return SS_OK;
 }
 
-ss_err_t ss_utun_detect_default_route(bool ipv6,
-                                      char *ifname_out, size_t ifname_cap,
-                                      char *gw_out, size_t gw_cap,
-                                      unsigned int *ifindex_out) {
-    if (ifname_out != nullptr && ifname_cap > 0) ifname_out[0] = '\0';
-    if (gw_out != nullptr && gw_cap > 0) gw_out[0] = '\0';
-    if (ifindex_out != nullptr) *ifindex_out = 0;
+static bool is_virtual_ifname(const char *ifn) {
+    if (ifn == nullptr || ifn[0] == '\0') {
+        return true;
+    }
+    static const char *const prefixes[] = {
+        "utun", "tun", "tap", "lo", "ppp", "ipsec", "gif", "stf", "awdl", "llw", "anpi",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t plen = strlen(prefixes[i]);
+        if (strncmp(ifn, prefixes[i], plen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_usable_gateway(bool ipv6, const char *gw) {
+    if (gw == nullptr || gw[0] == '\0') {
+        return false;
+    }
+    if (strncmp(gw, "link#", 5) == 0 || strcmp(gw, "localhost") == 0 ||
+        strcmp(gw, "127.0.0.1") == 0 || strcmp(gw, "::1") == 0) {
+        return false;
+    }
+    if (!ipv6) {
+        struct in_addr a4;
+        return inet_pton(AF_INET, gw, &a4) == 1;
+    }
+    const char *pct = strchr(gw, '%');
+    if (pct != nullptr) {
+        if (pct == gw || pct[1] == '\0') {
+            return false;
+        }
+        size_t ip_len = (size_t)(pct - gw);
+        if (ip_len >= INET6_ADDRSTRLEN) {
+            return false;
+        }
+        char base[INET6_ADDRSTRLEN];
+        memcpy(base, gw, ip_len);
+        base[ip_len] = '\0';
+        struct in6_addr a6;
+        return inet_pton(AF_INET6, base, &a6) == 1;
+    }
+    struct in6_addr a6;
+    return inet_pton(AF_INET6, gw, &a6) == 1;
+}
+
+static int run_cmd_capture(char *const argv[], char *buf, size_t buf_cap) {
+    if (buf == nullptr || buf_cap == 0) {
+        return -1;
+    }
+    buf[0] = '\0';
 
     int pipefd[2];
     if (pipe(pipefd) != 0) {
-        return SS_ERR_IO;
+        return -1;
     }
 
     posix_spawn_file_actions_t actions;
@@ -195,14 +240,7 @@ ss_err_t ss_utun_detect_default_route(bool ipv6,
     posix_spawn_file_actions_addclose(&actions, pipefd[0]);
     posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
     posix_spawn_file_actions_addclose(&actions, pipefd[1]);
-
-    char *argv_v4[] = {
-        (char *)"/sbin/route", (char *)"-n", (char *)"get", (char *)"default", nullptr,
-    };
-    char *argv_v6[] = {
-        (char *)"/sbin/route", (char *)"-n", (char *)"get", (char *)"-inet6", (char *)"default", nullptr,
-    };
-    char *const *argv = ipv6 ? argv_v6 : argv_v4;
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
 
     pid_t pid = 0;
     int rc = posix_spawn(&pid, argv[0], &actions, nullptr, argv, environ);
@@ -210,48 +248,332 @@ ss_err_t ss_utun_detect_default_route(bool ipv6,
     close(pipefd[1]);
     if (rc != 0) {
         close(pipefd[0]);
-        return SS_ERR_IO;
+        return -1;
     }
 
-    char buf[2048] = {};
     size_t total = 0;
-    while (total + 1 < sizeof(buf)) {
-        ssize_t n = read(pipefd[0], buf + total, sizeof(buf) - 1 - total);
-        if (n <= 0) {
+    while (total + 1 < buf_cap) {
+        ssize_t n = read(pipefd[0], buf + total, buf_cap - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
             break;
         }
         total += (size_t)n;
     }
+    buf[total] = '\0';
     close(pipefd[0]);
-    int status = 0;
-    (void)waitpid(pid, &status, 0);
 
-    char *saveptr = nullptr;
-    for (char *line = strtok_r(buf, "\n", &saveptr);
-         line != nullptr;
-         line = strtok_r(nullptr, "\n", &saveptr)) {
-        while (*line == ' ' || *line == '\t') line++;
-        if (strncmp(line, "interface:", 10) == 0 && ifname_out != nullptr) {
-            char *v = line + 10;
-            while (*v == ' ' || *v == '\t') v++;
-            char *e = v;
-            while (*e != '\0' && *e != ' ' && *e != '\t' && *e != '\r') e++;
-            *e = '\0';
-            snprintf(ifname_out, ifname_cap, "%s", v);
-        } else if (strncmp(line, "gateway:", 8) == 0 && gw_out != nullptr) {
-            char *v = line + 8;
-            while (*v == ' ' || *v == '\t') v++;
-            char *e = v;
-            while (*e != '\0' && *e != ' ' && *e != '\t' && *e != '\r') e++;
-            *e = '\0';
-            snprintf(gw_out, gw_cap, "%s", v);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+static void parse_route_get_output(const char *output,
+                                   char *ifname_out, size_t ifname_cap,
+                                   char *gw_out, size_t gw_cap) {
+    if (ifname_out != nullptr && ifname_cap > 0) ifname_out[0] = '\0';
+    if (gw_out != nullptr && gw_cap > 0) gw_out[0] = '\0';
+    if (output == nullptr) {
+        return;
+    }
+
+    const char *p = output;
+    while (*p != '\0') {
+        const char *eol = strchr(p, '\n');
+        size_t line_len = (eol != nullptr) ? (size_t)(eol - p) : strlen(p);
+        const char *line = p;
+        p = (eol != nullptr) ? (eol + 1) : (p + line_len);
+
+        while (line_len > 0 && (*line == ' ' || *line == '\t')) {
+            line++;
+            line_len--;
+        }
+        while (line_len > 0 && (line[line_len - 1] == '\r' ||
+                                line[line_len - 1] == ' ' ||
+                                line[line_len - 1] == '\t')) {
+            line_len--;
+        }
+
+        if (line_len >= 10 && strncmp(line, "interface:", 10) == 0 &&
+            ifname_out != nullptr && ifname_cap > 0) {
+            const char *v = line + 10;
+            size_t rem = line_len - 10;
+            while (rem > 0 && (*v == ' ' || *v == '\t')) {
+                v++;
+                rem--;
+            }
+            size_t tlen = 0;
+            while (tlen < rem && v[tlen] != ' ' && v[tlen] != '\t') {
+                tlen++;
+            }
+            if (tlen >= ifname_cap) tlen = ifname_cap - 1;
+            memcpy(ifname_out, v, tlen);
+            ifname_out[tlen] = '\0';
+        } else if (line_len >= 8 && strncmp(line, "gateway:", 8) == 0 &&
+                   gw_out != nullptr && gw_cap > 0) {
+            const char *v = line + 8;
+            size_t rem = line_len - 8;
+            while (rem > 0 && (*v == ' ' || *v == '\t')) {
+                v++;
+                rem--;
+            }
+            size_t tlen = 0;
+            while (tlen < rem && v[tlen] != ' ' && v[tlen] != '\t') {
+                tlen++;
+            }
+            if (tlen >= gw_cap) tlen = gw_cap - 1;
+            memcpy(gw_out, v, tlen);
+            gw_out[tlen] = '\0';
+        }
+    }
+}
+
+static bool query_route_get(bool ipv6, const char *ifscope,
+                            char *ifn_out, size_t ifn_cap,
+                            char *gw_out, size_t gw_cap) {
+    char *argv[10];
+    size_t argc = 0;
+    argv[argc++] = (char *)"/sbin/route";
+    argv[argc++] = (char *)"-n";
+    argv[argc++] = (char *)"get";
+    if (ipv6) {
+        argv[argc++] = (char *)"-inet6";
+    }
+    if (ifscope != nullptr && ifscope[0] != '\0') {
+        argv[argc++] = (char *)"-ifscope";
+        argv[argc++] = (char *)ifscope;
+    }
+    argv[argc++] = (char *)"default";
+    argv[argc] = nullptr;
+
+    char buf[2048];
+    if (run_cmd_capture(argv, buf, sizeof(buf)) != 0) {
+        return false;
+    }
+    parse_route_get_output(buf, ifn_out, ifn_cap, gw_out, gw_cap);
+    return true;
+}
+
+static size_t next_ws_token(const char *s, size_t len, size_t *pos,
+                            char *out, size_t out_cap) {
+    size_t i = *pos;
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
+        i++;
+    }
+    size_t start = i;
+    while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '\r') {
+        i++;
+    }
+    *pos = i;
+    size_t tok_len = i - start;
+    if (tok_len == 0) {
+        if (out_cap > 0) out[0] = '\0';
+        return 0;
+    }
+    size_t cp = (tok_len < out_cap) ? tok_len : (out_cap - 1);
+    memcpy(out, s + start, cp);
+    out[cp] = '\0';
+    return tok_len;
+}
+
+bool ss_utun_parse_netstat_default(const char *netstat_output,
+                                   bool ipv6,
+                                   const char *preferred_if,
+                                   char *ifname_out, size_t ifname_cap,
+                                   char *gw_out, size_t gw_cap) {
+    if (ifname_out != nullptr && ifname_cap > 0) ifname_out[0] = '\0';
+    if (gw_out != nullptr && gw_cap > 0) gw_out[0] = '\0';
+    if (netstat_output == nullptr) {
+        return false;
+    }
+
+    const bool has_pref = (preferred_if != nullptr && preferred_if[0] != '\0');
+    const char *p = netstat_output;
+    while (*p != '\0') {
+        const char *eol = strchr(p, '\n');
+        size_t line_len = (eol != nullptr) ? (size_t)(eol - p) : strlen(p);
+        const char *line = p;
+        p = (eol != nullptr) ? (eol + 1) : (p + line_len);
+
+        size_t pos = 0;
+        char dest[64] = {};
+        char gw[64] = {};
+        char flags[32] = {};
+        char netif[32] = {};
+        if (next_ws_token(line, line_len, &pos, dest, sizeof(dest)) == 0 ||
+            next_ws_token(line, line_len, &pos, gw, sizeof(gw)) == 0 ||
+            next_ws_token(line, line_len, &pos, flags, sizeof(flags)) == 0 ||
+            next_ws_token(line, line_len, &pos, netif, sizeof(netif)) == 0) {
+            continue;
+        }
+
+        if (strcmp(dest, "default") != 0) {
+            continue;
+        }
+        if (strchr(flags, 'U') == nullptr) {
+            continue;
+        }
+        if (!is_usable_gateway(ipv6, gw)) {
+            continue;
+        }
+        if (has_pref) {
+            if (strcmp(netif, preferred_if) != 0) {
+                continue;
+            }
+        } else {
+            if (is_virtual_ifname(netif)) {
+                continue;
+            }
+        }
+
+        if (ifname_out != nullptr && ifname_cap > 0) {
+            snprintf(ifname_out, ifname_cap, "%s", netif);
+        }
+        if (gw_out != nullptr && gw_cap > 0) {
+            snprintf(gw_out, gw_cap, "%s", gw);
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool scan_netstat_default(bool ipv6, const char *preferred_if,
+                                 char *ifname_out, size_t ifname_cap,
+                                 char *gw_out, size_t gw_cap) {
+    static constexpr size_t NETSTAT_BUF_CAP = 65536;
+    char *buf = malloc(NETSTAT_BUF_CAP);
+    if (buf == nullptr) {
+        return false;
+    }
+    char *argv[] = {
+        (char *)"/usr/sbin/netstat",
+        (char *)"-rn",
+        (char *)"-f",
+        (char *)(ipv6 ? "inet6" : "inet"),
+        nullptr,
+    };
+    bool ok = false;
+    if (run_cmd_capture(argv, buf, NETSTAT_BUF_CAP) == 0) {
+        ok = ss_utun_parse_netstat_default(buf, ipv6, preferred_if,
+                                           ifname_out, ifname_cap,
+                                           gw_out, gw_cap);
+    }
+    free(buf);
+    return ok;
+}
+
+ss_err_t ss_utun_detect_default_route(bool ipv6,
+                                      const char *preferred_if,
+                                      char *ifname_out, size_t ifname_cap,
+                                      char *gw_out, size_t gw_cap,
+                                      unsigned int *ifindex_out) {
+    if (ifname_out != nullptr && ifname_cap > 0) ifname_out[0] = '\0';
+    if (gw_out != nullptr && gw_cap > 0) gw_out[0] = '\0';
+    if (ifindex_out != nullptr) *ifindex_out = 0;
+
+    char det_if[32] = {};
+    char det_gw[64] = {};
+
+    if (preferred_if != nullptr && preferred_if[0] != '\0') {
+        char q_if[32] = {};
+        (void)query_route_get(ipv6, preferred_if, q_if, sizeof(q_if), det_gw, sizeof(det_gw));
+        if (!is_usable_gateway(ipv6, det_gw)) {
+            det_gw[0] = '\0';
+            (void)scan_netstat_default(ipv6, preferred_if, q_if, sizeof(q_if), det_gw, sizeof(det_gw));
+        }
+        snprintf(det_if, sizeof(det_if), "%s", (q_if[0] != '\0') ? q_if : preferred_if);
+    } else {
+        (void)query_route_get(ipv6, nullptr, det_if, sizeof(det_if), det_gw, sizeof(det_gw));
+        if (is_virtual_ifname(det_if) || !is_usable_gateway(ipv6, det_gw)) {
+            char phys_if[32] = {};
+            char phys_gw[64] = {};
+            if (scan_netstat_default(ipv6, nullptr, phys_if, sizeof(phys_if), phys_gw, sizeof(phys_gw))) {
+                if (det_if[0] != '\0') {
+                    SS_LOGW("default %s route uses '%s' (%s); falling back to physical interface '%s' (gw=%s)",
+                            ipv6 ? "IPv6" : "IPv4",
+                            det_if,
+                            is_usable_gateway(ipv6, det_gw) ? det_gw : "no gateway",
+                            phys_if, phys_gw);
+                }
+                snprintf(det_if, sizeof(det_if), "%s", phys_if);
+                snprintf(det_gw, sizeof(det_gw), "%s", phys_gw);
+            } else if (is_virtual_ifname(det_if)) {
+                SS_LOGW("default %s route uses virtual interface '%s' and no physical gateway was found; "
+                        "set 'bind_interface' and 'tun.bypass_gateway' in config if bypass routes are needed",
+                        ipv6 ? "IPv6" : "IPv4", det_if);
+            }
         }
     }
 
-    if (ifname_out != nullptr && ifname_out[0] != '\0' && ifindex_out != nullptr) {
-        *ifindex_out = if_nametoindex(ifname_out);
+    if (ifname_out != nullptr && ifname_cap > 0) {
+        snprintf(ifname_out, ifname_cap, "%s", det_if);
     }
-    return (ifname_out != nullptr && ifname_out[0] != '\0') ? SS_OK : SS_ERR_IO;
+    if (gw_out != nullptr && gw_cap > 0) {
+        snprintf(gw_out, gw_cap, "%s", det_gw);
+    }
+    if (det_if[0] != '\0' && ifindex_out != nullptr) {
+        *ifindex_out = if_nametoindex(det_if);
+    }
+    return (det_if[0] != '\0' || is_usable_gateway(ipv6, det_gw)) ? SS_OK : SS_ERR_IO;
+}
+
+static int run_bypass_route(const char *action, const char *cidr,
+                            const char *gw4, const char *gw6) {
+    if (cidr == nullptr || cidr[0] == '\0') {
+        return -1;
+    }
+    char target[48];
+    snprintf(target, sizeof(target), "%s", cidr);
+    size_t len = strlen(target);
+
+    if (strchr(target, ':') != nullptr) {
+        if (gw6 == nullptr || gw6[0] == '\0') {
+            return -2;
+        }
+        bool is_host = false;
+        if (len > 4 && strcmp(target + len - 4, "/128") == 0) {
+            target[len - 4] = '\0';
+            is_host = true;
+        } else if (strchr(target, '/') == nullptr) {
+            is_host = true;
+        }
+        char *argv[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)action,
+            (char *)"-inet6",
+            (char *)(is_host ? "-host" : "-net"),
+            target, (char *)gw6, nullptr,
+        };
+        return run_cmd_argv(argv);
+    }
+
+    if (gw4 == nullptr || gw4[0] == '\0') {
+        return -2;
+    }
+    bool is_host = false;
+    if (len > 3 && strcmp(target + len - 3, "/32") == 0) {
+        target[len - 3] = '\0';
+        is_host = true;
+    } else if (strchr(target, '/') == nullptr) {
+        is_host = true;
+    }
+    char *argv[] = {
+        (char *)"/sbin/route", (char *)"-n", (char *)action,
+        (char *)(is_host ? "-host" : "-net"),
+        target, (char *)gw4, nullptr,
+    };
+    return run_cmd_argv(argv);
 }
 
 ss_err_t ss_utun_setup_routes(ss_utun_t *tun,
@@ -293,23 +615,40 @@ ss_err_t ss_utun_setup_routes(ss_utun_t *tun,
         (void)run_cmd_argv(add_srv6);
     }
 
-    /* 2. Add IPv4 bypass CIDRs via original IPv4 gateway */
+    /* 2. Add IPv4/IPv6 bypass CIDRs via physical gateways */
     tun->bypass_cidr_count = 0;
-    if (bypass_cidrs != nullptr && tun->orig_gw4[0] != '\0') {
+    size_t skipped_no_gw = 0;
+    size_t failed_bp = 0;
+    if (bypass_cidrs != nullptr) {
         for (size_t i = 0; i < bypass_count && i < SS_MAX_BYPASS_CIDRS; ++i) {
-            if (strncmp(bypass_cidrs[i], "127.", 4) == 0) {
+            if (strncmp(bypass_cidrs[i], "127.", 4) == 0 ||
+                strcmp(bypass_cidrs[i], "::1") == 0 ||
+                strcmp(bypass_cidrs[i], "::1/128") == 0) {
                 continue;
             }
-            snprintf(tun->bypass_cidrs[tun->bypass_cidr_count],
-                     sizeof(tun->bypass_cidrs[0]), "%s", bypass_cidrs[i]);
-            char *add_bp[] = {
-                (char *)"/sbin/route", (char *)"-n", (char *)"add",
-                (char *)"-net", tun->bypass_cidrs[tun->bypass_cidr_count],
-                tun->orig_gw4, nullptr,
-            };
-            (void)run_cmd_argv(add_bp);
-            tun->bypass_cidr_count++;
+            int rc = run_bypass_route("add", bypass_cidrs[i], tun->orig_gw4, tun->orig_gw6);
+            if (rc == 0) {
+                snprintf(tun->bypass_cidrs[tun->bypass_cidr_count],
+                         sizeof(tun->bypass_cidrs[0]), "%s", bypass_cidrs[i]);
+                tun->bypass_cidr_count++;
+            } else if (rc == -2) {
+                skipped_no_gw++;
+            } else {
+                failed_bp++;
+                SS_LOGW("failed to add bypass route '%s' (rc=%d)", bypass_cidrs[i], rc);
+            }
         }
+    }
+    if (skipped_no_gw > 0) {
+        SS_LOGW("skipped %zu bypass_cidrs entries because no physical gateway was available "
+                "(set 'tun.bypass_gateway' / 'tun.bypass_gateway6' if needed)", skipped_no_gw);
+    }
+    if (tun->bypass_cidr_count > 0 || failed_bp > 0) {
+        SS_LOGI("installed %zu bypass route(s) (gw4=%s, gw6=%s, failed=%zu)",
+                tun->bypass_cidr_count,
+                tun->orig_gw4[0] != '\0' ? tun->orig_gw4 : "none",
+                tun->orig_gw6[0] != '\0' ? tun->orig_gw6 : "none",
+                failed_bp);
     }
 
     /* 3. IPv4 split-default routes 0.0.0.0/1 and 128.0.0.0/1 into utun */
@@ -378,6 +717,11 @@ void ss_utun_teardown_routes(ss_utun_t *tun) {
         (void)run_cmd_argv(dsrv6);
         tun->server_ip6[0] = '\0';
     }
+    for (size_t i = 0; i < tun->bypass_cidr_count; ++i) {
+        (void)run_bypass_route("delete", tun->bypass_cidrs[i], tun->orig_gw4, tun->orig_gw6);
+    }
+    tun->bypass_cidr_count = 0;
+
     if (tun->routes_v4_installed) {
         char *d1[] = {
             (char *)"/sbin/route", (char *)"-n", (char *)"delete",
@@ -390,13 +734,6 @@ void ss_utun_teardown_routes(ss_utun_t *tun) {
         (void)run_cmd_argv(d1);
         (void)run_cmd_argv(d2);
 
-        for (size_t i = 0; i < tun->bypass_cidr_count; ++i) {
-            char *dbp[] = {
-                (char *)"/sbin/route", (char *)"-n", (char *)"delete",
-                (char *)"-net", tun->bypass_cidrs[i], tun->orig_gw4, nullptr,
-            };
-            (void)run_cmd_argv(dbp);
-        }
         if (tun->server_ip4[0] != '\0' && tun->orig_gw4[0] != '\0') {
             char *dsrv[] = {
                 (char *)"/sbin/route", (char *)"-n", (char *)"delete",

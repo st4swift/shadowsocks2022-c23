@@ -1590,15 +1590,28 @@ ss_err_t ss_client_run(const ss_client_config_t *cfg, const ss_client_opts_t *op
 
             if (cfg->bind_interface[0] != '\0') {
                 snprintf(orig_if4, sizeof(orig_if4), "%s", cfg->bind_interface);
+                snprintf(orig_if6, sizeof(orig_if6), "%s", cfg->bind_interface);
                 orig_idx4 = if_nametoindex(orig_if4);
                 orig_idx6 = orig_idx4;
-                (void)ss_utun_detect_default_route(false, nullptr, 0, orig_gw4, sizeof(orig_gw4), nullptr);
-                (void)ss_utun_detect_default_route(true, nullptr, 0, orig_gw6, sizeof(orig_gw6), nullptr);
+                if (orig_idx4 == 0) {
+                    SS_LOGW("bind_interface '%s' not found (if_nametoindex=0)", cfg->bind_interface);
+                }
+                (void)ss_utun_detect_default_route(false, cfg->bind_interface, nullptr, 0,
+                                                   orig_gw4, sizeof(orig_gw4), nullptr);
+                (void)ss_utun_detect_default_route(true, cfg->bind_interface, nullptr, 0,
+                                                   orig_gw6, sizeof(orig_gw6), nullptr);
             } else {
-                (void)ss_utun_detect_default_route(false, orig_if4, sizeof(orig_if4),
+                (void)ss_utun_detect_default_route(false, nullptr, orig_if4, sizeof(orig_if4),
                                                    orig_gw4, sizeof(orig_gw4), &orig_idx4);
-                (void)ss_utun_detect_default_route(true, orig_if6, sizeof(orig_if6),
+                (void)ss_utun_detect_default_route(true, nullptr, orig_if6, sizeof(orig_if6),
                                                    orig_gw6, sizeof(orig_gw6), &orig_idx6);
+            }
+
+            if (cfg->tun_bypass_gateway[0] != '\0') {
+                snprintf(orig_gw4, sizeof(orig_gw4), "%s", cfg->tun_bypass_gateway);
+            }
+            if (cfg->tun_bypass_gateway6[0] != '\0') {
+                snprintf(orig_gw6, sizeof(orig_gw6), "%s", cfg->tun_bypass_gateway6);
             }
 
             if (cli.server_sa.ss_family == AF_INET6) {

@@ -292,3 +292,27 @@ sudo ./scripts/run-macos-tun.sh -c configs/client.macos.json --dns 1.1.1.1
 ```bash
 ./dist/ss2022-client-macos-universal -c configs/client.macos.json --no-tun
 ```
+
+### 双 TUN 共存与直连旁路配置（`bind_interface` / `tun.bypass_gateway`）
+
+如果本机同时运行了其他 VPN / 代理软件的 `utun`（占用了系统 `default` 路由），客户端会自动从底层物理网卡（如 `en0`）探测真实路由器网关，确保出站防回环绑定与 `tun.bypass_cidrs` 旁路路由（支持 `/32` 主机路由与 IPv4/IPv6 CIDR）依然生效。
+
+也可在配置中显式指定物理网卡和旁路网关（空字符串 `""` 表示自动探测）：
+
+```json
+{
+  "bind_interface": "en0",
+  "tun": {
+    "bypass_gateway": "192.168.1.1",
+    "bypass_gateway6": "fe80::1%en0",
+    "bypass_cidrs": [
+      "127.0.0.0/8",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "169.254.0.0/16",
+      "154.17.3.228/32"
+    ]
+  }
+}
+```

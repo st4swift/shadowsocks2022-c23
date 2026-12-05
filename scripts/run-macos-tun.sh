@@ -85,6 +85,14 @@ trap restore_dns EXIT
 if [[ -n "${DNS_IP}" ]]; then
     if [[ -z "${NET_SERVICE}" ]]; then
         DEF_IF="$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')"
+        case "${DEF_IF}" in
+            ""|utun*|tun*|tap*|ppp*|ipsec*)
+                PHYS_IF="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $3 ~ /U/ && $4 !~ /^(utun|tun|tap|lo|ppp|ipsec|gif|stf|awdl|llw|anpi)/ { print $4; exit }')"
+                if [[ -n "${PHYS_IF}" ]]; then
+                    DEF_IF="${PHYS_IF}"
+                fi
+                ;;
+        esac
         if [[ -n "${DEF_IF}" ]]; then
             NET_SERVICE="$(networksetup -listallhardwareports | awk -v dev="${DEF_IF}" '
                 /Hardware Port:/ { sub(/^Hardware Port: /, ""); port=$0 }
