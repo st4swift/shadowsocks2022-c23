@@ -40,11 +40,27 @@ static int run_cmd_argv(char *const argv[]) {
     return -1;
 }
 
+static void tune_utun_buffers(int fd) {
+    static constexpr int sizes[] = {2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        int sz = sizes[i];
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) {
+            break;
+        }
+    }
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        int sz = sizes[i];
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) {
+            break;
+        }
+    }
+}
+
 ss_err_t ss_utun_open(const char *requested_name, ss_utun_t *out) {
     if (out == nullptr) {
         return SS_ERR_INVALID_ARG;
     }
-    *out = (ss_utun_t){.fd = -1, .mtu = 1500};
+    *out = (ss_utun_t){.fd = -1, .mtu = 1360};
 
     uint32_t unit = 0; /* 0 = kernel auto-assign next free utunN */
     if (requested_name != nullptr && strncmp(requested_name, "utun", 4) == 0 &&
@@ -94,6 +110,8 @@ ss_err_t ss_utun_open(const char *requested_name, ss_utun_t *out) {
     }
     out->ifname[sizeof(out->ifname) - 1] = '\0';
 
+    tune_utun_buffers(fd);
+
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 ||
         fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
@@ -106,12 +124,14 @@ ss_err_t ss_utun_open(const char *requested_name, ss_utun_t *out) {
 }
 
 ss_err_t ss_utun_configure(ss_utun_t *tun,
-                           const char *local_ip,
-                           const char *peer_ip,
-                           const char *netmask,
+                           const char *local_ip4,
+                           const char *peer_ip4,
+                           const char *netmask4,
+                           const char *local_ip6,
+                           uint8_t prefix6,
                            uint16_t mtu) {
-    if (tun == nullptr || tun->fd < 0 || local_ip == nullptr ||
-        peer_ip == nullptr || netmask == nullptr) {
+    if (tun == nullptr || tun->fd < 0 || local_ip4 == nullptr ||
+        peer_ip4 == nullptr || netmask4 == nullptr) {
         return SS_ERR_INVALID_ARG;
     }
     char mtu_str[16];
@@ -121,24 +141,44 @@ ss_err_t ss_utun_configure(ss_utun_t *tun,
         (char *)"/sbin/ifconfig",
         tun->ifname,
         (char *)"inet",
-        (char *)local_ip,
-        (char *)peer_ip,
+        (char *)local_ip4,
+        (char *)peer_ip4,
         (char *)"netmask",
-        (char *)netmask,
+        (char *)netmask4,
         (char *)"mtu",
         mtu_str,
         (char *)"up",
         nullptr,
     };
     if (run_cmd_argv(argv) != 0) {
-        SS_LOGE("failed to configure %s via ifconfig", tun->ifname);
+        SS_LOGE("failed to configure IPv4 on %s via ifconfig", tun->ifname);
         return SS_ERR_IO;
     }
+
+    if (local_ip6 != nullptr && local_ip6[0] != '\0') {
+        char pref_str[16];
+        snprintf(pref_str, sizeof(pref_str), "%u", (unsigned)(prefix6 > 0 ? prefix6 : 64));
+        char *argv6[] = {
+            (char *)"/sbin/ifconfig",
+            tun->ifname,
+            (char *)"inet6",
+            (char *)local_ip6,
+            (char *)"prefixlen",
+            pref_str,
+            (char *)"up",
+            nullptr,
+        };
+        if (run_cmd_argv(argv6) != 0) {
+            SS_LOGW("failed to configure IPv6 (%s/%s) on %s", local_ip6, pref_str, tun->ifname);
+        }
+    }
+
     tun->mtu = mtu;
     return SS_OK;
 }
 
-ss_err_t ss_utun_detect_default_route(char *ifname_out, size_t ifname_cap,
+ss_err_t ss_utun_detect_default_route(bool ipv6,
+                                      char *ifname_out, size_t ifname_cap,
                                       char *gw_out, size_t gw_cap,
                                       unsigned int *ifindex_out) {
     if (ifname_out != nullptr && ifname_cap > 0) ifname_out[0] = '\0';
@@ -156,13 +196,14 @@ ss_err_t ss_utun_detect_default_route(char *ifname_out, size_t ifname_cap,
     posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
     posix_spawn_file_actions_addclose(&actions, pipefd[1]);
 
-    char *argv[] = {
-        (char *)"/sbin/route",
-        (char *)"-n",
-        (char *)"get",
-        (char *)"default",
-        nullptr,
+    char *argv_v4[] = {
+        (char *)"/sbin/route", (char *)"-n", (char *)"get", (char *)"default", nullptr,
     };
+    char *argv_v6[] = {
+        (char *)"/sbin/route", (char *)"-n", (char *)"get", (char *)"-inet6", (char *)"default", nullptr,
+    };
+    char *const *argv = ipv6 ? argv_v6 : argv_v4;
+
     pid_t pid = 0;
     int rc = posix_spawn(&pid, argv[0], &actions, nullptr, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
@@ -215,32 +256,46 @@ ss_err_t ss_utun_detect_default_route(char *ifname_out, size_t ifname_cap,
 
 ss_err_t ss_utun_setup_routes(ss_utun_t *tun,
                               const char *server_ip,
-                              const char *orig_gw,
+                              const char *orig_gw4,
+                              const char *orig_gw6,
+                              bool enable_ipv6,
                               const char (*bypass_cidrs)[48],
                               size_t bypass_count) {
     if (tun == nullptr || tun->fd < 0) {
         return SS_ERR_INVALID_ARG;
     }
 
-    if (orig_gw != nullptr && orig_gw[0] != '\0') {
-        snprintf(tun->orig_gw, sizeof(tun->orig_gw), "%s", orig_gw);
+    if (orig_gw4 != nullptr && orig_gw4[0] != '\0') {
+        snprintf(tun->orig_gw4, sizeof(tun->orig_gw4), "%s", orig_gw4);
+    }
+    if (orig_gw6 != nullptr && orig_gw6[0] != '\0') {
+        snprintf(tun->orig_gw6, sizeof(tun->orig_gw6), "%s", orig_gw6);
     }
 
-    /* 1. Pin Shadowsocks server host route to original gateway to prevent routing loops */
+    /* 1. Pin Shadowsocks server host route (IPv4 or IPv6) to original gateway */
     struct in_addr srv_a4 = {};
+    struct in6_addr srv_a6 = {};
     if (server_ip != nullptr && inet_pton(AF_INET, server_ip, &srv_a4) == 1 &&
-        tun->orig_gw[0] != '\0') {
-        snprintf(tun->server_ip, sizeof(tun->server_ip), "%s", server_ip);
-        char *add_srv[] = {
+        tun->orig_gw4[0] != '\0') {
+        snprintf(tun->server_ip4, sizeof(tun->server_ip4), "%s", server_ip);
+        char *add_srv4[] = {
             (char *)"/sbin/route", (char *)"-n", (char *)"add",
-            (char *)"-host", tun->server_ip, tun->orig_gw, nullptr,
+            (char *)"-host", tun->server_ip4, tun->orig_gw4, nullptr,
         };
-        (void)run_cmd_argv(add_srv);
+        (void)run_cmd_argv(add_srv4);
+    } else if (server_ip != nullptr && inet_pton(AF_INET6, server_ip, &srv_a6) == 1 &&
+               tun->orig_gw6[0] != '\0') {
+        snprintf(tun->server_ip6, sizeof(tun->server_ip6), "%s", server_ip);
+        char *add_srv6[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"add",
+            (char *)"-inet6", (char *)"-host", tun->server_ip6, tun->orig_gw6, nullptr,
+        };
+        (void)run_cmd_argv(add_srv6);
     }
 
-    /* 2. Add bypass CIDRs via original gateway */
+    /* 2. Add IPv4 bypass CIDRs via original IPv4 gateway */
     tun->bypass_cidr_count = 0;
-    if (bypass_cidrs != nullptr && tun->orig_gw[0] != '\0') {
+    if (bypass_cidrs != nullptr && tun->orig_gw4[0] != '\0') {
         for (size_t i = 0; i < bypass_count && i < SS_MAX_BYPASS_CIDRS; ++i) {
             if (strncmp(bypass_cidrs[i], "127.", 4) == 0) {
                 continue;
@@ -250,14 +305,14 @@ ss_err_t ss_utun_setup_routes(ss_utun_t *tun,
             char *add_bp[] = {
                 (char *)"/sbin/route", (char *)"-n", (char *)"add",
                 (char *)"-net", tun->bypass_cidrs[tun->bypass_cidr_count],
-                tun->orig_gw, nullptr,
+                tun->orig_gw4, nullptr,
             };
             (void)run_cmd_argv(add_bp);
             tun->bypass_cidr_count++;
         }
     }
 
-    /* 3. Split-default routes 0.0.0.0/1 and 128.0.0.0/1 into utun interface */
+    /* 3. IPv4 split-default routes 0.0.0.0/1 and 128.0.0.0/1 into utun */
     char *r1[] = {
         (char *)"/sbin/route", (char *)"-n", (char *)"add",
         (char *)"-net", (char *)"0.0.0.0/1", (char *)"-interface", tun->ifname, nullptr,
@@ -267,49 +322,91 @@ ss_err_t ss_utun_setup_routes(ss_utun_t *tun,
         (char *)"-net", (char *)"128.0.0.0/1", (char *)"-interface", tun->ifname, nullptr,
     };
     if (run_cmd_argv(r1) != 0 || run_cmd_argv(r2) != 0) {
-        SS_LOGW("failed to install split-default routes on %s; rolling back", tun->ifname);
-        tun->routes_installed = true;
+        SS_LOGW("failed to install IPv4 split-default routes on %s; rolling back", tun->ifname);
+        tun->routes_v4_installed = true;
         ss_utun_teardown_routes(tun);
         return SS_ERR_IO;
     }
+    tun->routes_v4_installed = true;
 
-    tun->routes_installed = true;
-    SS_LOGI("installed split-default routes (0.0.0.0/1, 128.0.0.0/1) -> %s (bypass gw=%s)",
-            tun->ifname, tun->orig_gw[0] != '\0' ? tun->orig_gw : "none");
+    /* 4. IPv6 split-default routes ::/1 and 8000::/1 into utun (prevents Happy Eyeballs IPv6 bypass!) */
+    if (enable_ipv6) {
+        char *r6_1[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"add", (char *)"-inet6",
+            (char *)"-net", (char *)"::/1", (char *)"-interface", tun->ifname, nullptr,
+        };
+        char *r6_2[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"add", (char *)"-inet6",
+            (char *)"-net", (char *)"8000::/1", (char *)"-interface", tun->ifname, nullptr,
+        };
+        if (run_cmd_argv(r6_1) == 0 && run_cmd_argv(r6_2) == 0) {
+            tun->routes_v6_installed = true;
+            SS_LOGI("installed IPv6 split-default routes (::/1, 8000::/1) -> %s (bypass gw6=%s)",
+                    tun->ifname, tun->orig_gw6[0] != '\0' ? tun->orig_gw6 : "none");
+        } else {
+            SS_LOGW("could not install IPv6 split-default routes on %s (continuing IPv4-only)", tun->ifname);
+        }
+    }
+
+    SS_LOGI("installed IPv4 split-default routes (0.0.0.0/1, 128.0.0.0/1) -> %s (bypass gw4=%s)",
+            tun->ifname, tun->orig_gw4[0] != '\0' ? tun->orig_gw4 : "none");
     return SS_OK;
 }
 
 void ss_utun_teardown_routes(ss_utun_t *tun) {
-    if (tun == nullptr || !tun->routes_installed) {
+    if (tun == nullptr) {
         return;
     }
-    char *d1[] = {
-        (char *)"/sbin/route", (char *)"-n", (char *)"delete",
-        (char *)"-net", (char *)"0.0.0.0/1", (char *)"-interface", tun->ifname, nullptr,
-    };
-    char *d2[] = {
-        (char *)"/sbin/route", (char *)"-n", (char *)"delete",
-        (char *)"-net", (char *)"128.0.0.0/1", (char *)"-interface", tun->ifname, nullptr,
-    };
-    (void)run_cmd_argv(d1);
-    (void)run_cmd_argv(d2);
+    if (tun->routes_v6_installed) {
+        char *d6_1[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"delete", (char *)"-inet6",
+            (char *)"-net", (char *)"::/1", (char *)"-interface", tun->ifname, nullptr,
+        };
+        char *d6_2[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"delete", (char *)"-inet6",
+            (char *)"-net", (char *)"8000::/1", (char *)"-interface", tun->ifname, nullptr,
+        };
+        (void)run_cmd_argv(d6_1);
+        (void)run_cmd_argv(d6_2);
+        tun->routes_v6_installed = false;
+    }
+    if (tun->server_ip6[0] != '\0' && tun->orig_gw6[0] != '\0') {
+        char *dsrv6[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"delete",
+            (char *)"-inet6", (char *)"-host", tun->server_ip6, tun->orig_gw6, nullptr,
+        };
+        (void)run_cmd_argv(dsrv6);
+        tun->server_ip6[0] = '\0';
+    }
+    if (tun->routes_v4_installed) {
+        char *d1[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"delete",
+            (char *)"-net", (char *)"0.0.0.0/1", (char *)"-interface", tun->ifname, nullptr,
+        };
+        char *d2[] = {
+            (char *)"/sbin/route", (char *)"-n", (char *)"delete",
+            (char *)"-net", (char *)"128.0.0.0/1", (char *)"-interface", tun->ifname, nullptr,
+        };
+        (void)run_cmd_argv(d1);
+        (void)run_cmd_argv(d2);
 
-    for (size_t i = 0; i < tun->bypass_cidr_count; ++i) {
-        char *dbp[] = {
-            (char *)"/sbin/route", (char *)"-n", (char *)"delete",
-            (char *)"-net", tun->bypass_cidrs[i], tun->orig_gw, nullptr,
-        };
-        (void)run_cmd_argv(dbp);
+        for (size_t i = 0; i < tun->bypass_cidr_count; ++i) {
+            char *dbp[] = {
+                (char *)"/sbin/route", (char *)"-n", (char *)"delete",
+                (char *)"-net", tun->bypass_cidrs[i], tun->orig_gw4, nullptr,
+            };
+            (void)run_cmd_argv(dbp);
+        }
+        if (tun->server_ip4[0] != '\0' && tun->orig_gw4[0] != '\0') {
+            char *dsrv[] = {
+                (char *)"/sbin/route", (char *)"-n", (char *)"delete",
+                (char *)"-host", tun->server_ip4, tun->orig_gw4, nullptr,
+            };
+            (void)run_cmd_argv(dsrv);
+        }
+        tun->routes_v4_installed = false;
+        SS_LOGI("restored macOS routes for %s", tun->ifname);
     }
-    if (tun->server_ip[0] != '\0' && tun->orig_gw[0] != '\0') {
-        char *dsrv[] = {
-            (char *)"/sbin/route", (char *)"-n", (char *)"delete",
-            (char *)"-host", tun->server_ip, tun->orig_gw, nullptr,
-        };
-        (void)run_cmd_argv(dsrv);
-    }
-    tun->routes_installed = false;
-    SS_LOGI("restored macOS routes for %s", tun->ifname);
 }
 
 void ss_utun_close(ss_utun_t *tun) {

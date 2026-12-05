@@ -29,23 +29,46 @@ typedef struct {
     uint8_t udp_rx[2048];
     size_t udp_rx_len;
     uint16_t udp_dst_port;
+    uint8_t udp_src_ver;
 } mock_tun_env_t;
 
 static void mock_write_ip(void *ctx, const uint8_t *pkt, size_t len) {
     mock_tun_env_t *e = ctx;
     CHECK(len >= 20 && len <= sizeof(e->last_pkt));
-    /* Every emitted IPv4 header MUST have valid RFC 1071 checksum */
-    CHECK(ss_inet_checksum(pkt, 20) == 0);
+    uint8_t ver = (uint8_t)(pkt[0] >> 4U);
+    if (ver == 4U) {
+        CHECK(ss_inet_checksum(pkt, 20) == 0);
+        if (pkt[9] == 6 || pkt[9] == 17) {
+            ss_tun_ip_t src = {}, dst = {};
+            src.ver = 4; dst.ver = 4;
+            memcpy(src.bytes, pkt + 12, 4);
+            memcpy(dst.bytes, pkt + 16, 4);
+            CHECK(ss_l4_checksum(&src, &dst, pkt[9], pkt + 20, len - 20) == 0);
+        }
+    } else if (ver == 6U) {
+        CHECK(len >= 40);
+        uint8_t nh = pkt[6];
+        if (nh == 6 || nh == 17 || nh == 58) {
+            ss_tun_ip_t src = ss_tun_ip_v6(pkt + 8);
+            ss_tun_ip_t dst = ss_tun_ip_v6(pkt + 24);
+            CHECK(ss_l4_checksum(&src, &dst, nh, pkt + 40, len - 40) == 0);
+        }
+    } else {
+        CHECK(false);
+    }
     memcpy(e->last_pkt, pkt, len);
     e->last_pkt_len = len;
     e->tx_count++;
 }
 
-static bool mock_on_tcp_open(void *ctx, ss_tun_tcp_t *tcb, uint32_t dst_ip_be, uint16_t dst_port) {
-    (void)dst_ip_be;
+static bool mock_on_tcp_open(void *ctx, ss_tun_tcp_t *tcb, const ss_tun_ip_t *dst_ip, uint16_t dst_port) {
+    (void)dst_ip;
     CHECK(dst_port == 443);
     mock_tun_env_t *e = ctx;
     e->active_tcb = tcb;
+    e->tcp_closed = false;
+    e->tcp_fin_seen = false;
+    e->tcp_rx_len = 0;
     return true;
 }
 
@@ -70,10 +93,9 @@ static void mock_on_tcp_close(void *ctx, ss_tun_tcp_t *tcb) {
     e->active_tcb = nullptr;
 }
 
-static void mock_on_udp(void *ctx, uint32_t src_ip, uint16_t src_port,
-                        uint32_t dst_ip, uint16_t dst_port,
+static void mock_on_udp(void *ctx, const ss_tun_ip_t *src_ip, uint16_t src_port,
+                        const ss_tun_ip_t *dst_ip, uint16_t dst_port,
                         const uint8_t *pl, size_t pl_len) {
-    (void)src_ip;
     (void)src_port;
     (void)dst_ip;
     mock_tun_env_t *e = ctx;
@@ -81,23 +103,35 @@ static void mock_on_udp(void *ctx, uint32_t src_ip, uint16_t src_port,
     memcpy(e->udp_rx, pl, pl_len);
     e->udp_rx_len = pl_len;
     e->udp_dst_port = dst_port;
+    e->udp_src_ver = src_ip->ver;
 }
 
-static size_t build_ipv4_tcp(uint8_t *out, uint32_t src_ip, uint16_t src_port,
-                             uint32_t dst_ip, uint16_t dst_port,
-                             uint32_t seq, uint32_t ack, uint8_t flags,
-                             const uint8_t *pl, size_t pl_len) {
-    size_t total = 40 + pl_len;
+static size_t build_tcp_pkt(uint8_t *out, const ss_tun_ip_t *src_ip, uint16_t src_port,
+                            const ss_tun_ip_t *dst_ip, uint16_t dst_port,
+                            uint32_t seq, uint32_t ack, uint8_t flags,
+                            uint16_t wnd, const uint8_t *pl, size_t pl_len) {
+    size_t ip_len = (src_ip->ver == 6U) ? 40U : 20U;
+    size_t l4_len = 20 + pl_len;
+    size_t total = ip_len + l4_len;
     memset(out, 0, total);
-    out[0] = 0x45;
-    ss_store_be16(out + 2, (uint16_t)total);
-    out[8] = 64;
-    out[9] = 6;
-    memcpy(out + 12, &src_ip, 4);
-    memcpy(out + 16, &dst_ip, 4);
-    ss_store_be16(out + 10, ss_inet_checksum(out, 20));
+    if (src_ip->ver == 4U) {
+        out[0] = 0x45;
+        ss_store_be16(out + 2, (uint16_t)total);
+        out[8] = 64;
+        out[9] = 6;
+        memcpy(out + 12, src_ip->bytes, 4);
+        memcpy(out + 16, dst_ip->bytes, 4);
+        ss_store_be16(out + 10, ss_inet_checksum(out, 20));
+    } else {
+        out[0] = 0x60;
+        ss_store_be16(out + 4, (uint16_t)l4_len);
+        out[6] = 6;
+        out[7] = 64;
+        memcpy(out + 8, src_ip->bytes, 16);
+        memcpy(out + 24, dst_ip->bytes, 16);
+    }
 
-    uint8_t *tcp = out + 20;
+    uint8_t *tcp = out + ip_len;
     ss_store_be16(tcp + 0, src_port);
     ss_store_be16(tcp + 2, dst_port);
     tcp[4] = (uint8_t)(seq >> 24U);
@@ -110,12 +144,13 @@ static size_t build_ipv4_tcp(uint8_t *out, uint32_t src_ip, uint16_t src_port,
     tcp[11] = (uint8_t)(ack & 0xFFU);
     tcp[12] = 0x50;
     tcp[13] = flags;
-    ss_store_be16(tcp + 14, 65535);
+    ss_store_be16(tcp + 14, wnd);
     if (pl_len > 0) memcpy(tcp + 20, pl, pl_len);
+    ss_store_be16(tcp + 16, ss_l4_checksum(src_ip, dst_ip, 6, tcp, l4_len));
     return total;
 }
 
-static void test_tun_tcp_udp_icmp(void) {
+static void test_tun_ipv4_ooo_zwp_reuse(void) {
     mock_tun_env_t env = {};
     ss_tun_stack_t st;
     ss_tun_callbacks_t cbs = {
@@ -127,81 +162,124 @@ static void test_tun_tcp_udp_icmp(void) {
         .on_tcp_close = mock_on_tcp_close,
         .on_udp_packet = mock_on_udp,
     };
-    CHECK(ss_tun_stack_init(&st, 1500, 60, 128, cbs) == SS_OK);
+    CHECK(ss_tun_stack_init(&st, 1360, 60, 128, cbs) == SS_OK);
 
-    uint32_t cip = htonl(0xC6120001U); /* 198.18.0.1 */
-    uint32_t rip = htonl(0x01010101U); /* 1.1.1.1 */
+    ss_tun_ip_t cip = ss_tun_ip_v4(htonl(0xC6120001U)); /* 198.18.0.1 */
+    ss_tun_ip_t rip = ss_tun_ip_v4(htonl(0x01010101U)); /* 1.1.1.1 */
 
-    /* 1. TCP 3-way handshake + data + server reply + RTO + FIN */
     uint8_t pkt[2048];
-    size_t n = build_ipv4_tcp(pkt, cip, 50000, rip, 443, 1000, 0, 0x02, nullptr, 0);
+    size_t n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1000, 0, 0x02, 65535, nullptr, 0);
     ss_tun_stack_input(&st, pkt, n, 1000);
     CHECK(env.active_tcb != nullptr && env.tx_count == 1);
     CHECK((env.last_pkt[20 + 13] & 0x12) == 0x12); /* SYN|ACK */
     uint32_t srv_iss = ((uint32_t)env.last_pkt[24] << 24U) | ((uint32_t)env.last_pkt[25] << 16U) |
                        ((uint32_t)env.last_pkt[26] << 8U)  | env.last_pkt[27];
 
-    /* Final ACK of handshake */
-    n = build_ipv4_tcp(pkt, cip, 50000, rip, 443, 1001, srv_iss + 1, 0x10, nullptr, 0);
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1001, srv_iss + 1, 0x10, 65535, nullptr, 0);
     ss_tun_stack_input(&st, pkt, n, 1010);
     CHECK(env.active_tcb->state == TUN_TCP_ESTABLISHED);
 
-    /* Client sends data + overlapping retransmit */
-    n = build_ipv4_tcp(pkt, cip, 50000, rip, 443, 1001, srv_iss + 1, 0x18, (const uint8_t *)"hello", 5);
+    /* Out-of-order segment: seq=1006 ("-world") arrives BEFORE seq=1001 ("hello") */
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1006, srv_iss + 1, 0x18, 65535, (const uint8_t *)"-world", 6);
     ss_tun_stack_input(&st, pkt, n, 1020);
-    CHECK(env.tcp_rx_len == 5 && memcmp(env.tcp_rx, "hello", 5) == 0);
+    CHECK(env.tcp_rx_len == 0);
 
-    n = build_ipv4_tcp(pkt, cip, 50000, rip, 443, 1003, srv_iss + 1, 0x18, (const uint8_t *)"llo-world", 9);
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1001, srv_iss + 1, 0x18, 65535, (const uint8_t *)"hello", 5);
     ss_tun_stack_input(&st, pkt, n, 1030);
     CHECK(env.tcp_rx_len == 11 && memcmp(env.tcp_rx, "hello-world", 11) == 0);
 
-    /* Server sends data -> verify RTO retransmission if unacked */
+    /* Zero-Window Probe (ZWP): peer sets window=0, app queues data, tick +600ms emits ZWP */
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1012, srv_iss + 1, 0x10, 0, nullptr, 0);
+    ss_tun_stack_input(&st, pkt, n, 1040);
     size_t prev_tx = env.tx_count;
-    CHECK(ss_tun_tcp_send(env.active_tcb, (const uint8_t *)"REPLY", 5, 1040) == SS_OK);
+    CHECK(ss_tun_tcp_send(env.active_tcb, (const uint8_t *)"ZWP-DATA", 8, 1050) == SS_OK);
+    CHECK(env.tx_count == prev_tx); /* blocked by zero window */
+    ss_tun_stack_tick(&st, 1650);   /* >= 500ms -> emits zero-window probe */
     CHECK(env.tx_count == prev_tx + 1);
-    CHECK(env.last_pkt_len == 45 && memcmp(env.last_pkt + 40, "REPLY", 5) == 0);
 
-    ss_tun_stack_tick(&st, 1500); /* > 300ms RTO -> must retransmit */
+    /* Peer reopens window -> data flows and gets ACKed */
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1012, srv_iss + 1, 0x10, 65535, nullptr, 0);
+    ss_tun_stack_input(&st, pkt, n, 1660);
     CHECK(env.tx_count == prev_tx + 2);
+    CHECK(env.last_pkt_len == 48 && memcmp(env.last_pkt + 40, "ZWP-DATA", 8) == 0);
 
-    /* Client ACKs REPLY + sends FIN */
-    n = build_ipv4_tcp(pkt, cip, 50000, rip, 443, 1012, srv_iss + 6, 0x11, nullptr, 0);
-    ss_tun_stack_input(&st, pkt, n, 1510);
-    CHECK(env.tcp_fin_seen && env.active_tcb->state == TUN_TCP_CLOSE_WAIT);
+    /* Client ACKs data + FIN -> server closes write -> enters TIME_WAIT after FIN_WAIT_2 */
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1012, srv_iss + 9, 0x10, 65535, nullptr, 0);
+    ss_tun_stack_input(&st, pkt, n, 1670);
+    ss_tun_tcp_close_write(env.active_tcb, 1680);
+    CHECK(env.active_tcb->state == TUN_TCP_FIN_WAIT_1);
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 1012, srv_iss + 10, 0x11, 65535, nullptr, 0);
+    ss_tun_stack_input(&st, pkt, n, 1690);
+    CHECK(env.active_tcb->state == TUN_TCP_TIME_WAIT);
 
-    /* Server closes write -> LAST_ACK -> client ACKs FIN -> TCB destroyed */
-    ss_tun_tcp_close_write(env.active_tcb, 1520);
-    CHECK(env.active_tcb->state == TUN_TCP_LAST_ACK);
-    n = build_ipv4_tcp(pkt, cip, 50000, rip, 443, 1013, srv_iss + 7, 0x10, nullptr, 0);
-    ss_tun_stack_input(&st, pkt, n, 1530);
-    CHECK(env.tcp_closed && st.tcp_count == 0);
+    /* TIME_WAIT SYN reuse on identical 4-tuple creates fresh TCB immediately */
+    n = build_tcp_pkt(pkt, &cip, 50000, &rip, 443, 2000, 0, 0x02, 65535, nullptr, 0);
+    ss_tun_stack_input(&st, pkt, n, 1700);
+    CHECK(env.active_tcb != nullptr && env.active_tcb->state == TUN_TCP_SYN_RCVD && st.tcp_count == 1);
 
-    /* 2. UDP send & receive */
-    ss_tun_send_udp(&st, rip, 53, cip, 40000, (const uint8_t *)"dns-resp", 8);
-    CHECK(env.last_pkt_len == 20 + 8 + 8);
-    CHECK(env.last_pkt[9] == 17);
-    /* Feed that packet back as inbound UDP to verify parser */
-    ss_tun_stack_input(&st, env.last_pkt, env.last_pkt_len, 1600);
-    CHECK(env.udp_rx_len == 8 && memcmp(env.udp_rx, "dns-resp", 8) == 0 && env.udp_dst_port == 40000);
+    ss_tun_stack_free(&st);
+}
 
-    /* 3. ICMP Echo Request -> Reply */
-    uint8_t icmp_pkt[28] = {};
-    icmp_pkt[0] = 0x45;
-    ss_store_be16(icmp_pkt + 2, 28);
-    icmp_pkt[8] = 64;
-    icmp_pkt[9] = 1;
-    memcpy(icmp_pkt + 12, &cip, 4);
-    memcpy(icmp_pkt + 16, &rip, 4);
-    ss_store_be16(icmp_pkt + 10, ss_inet_checksum(icmp_pkt, 20));
-    icmp_pkt[20] = 8; /* Echo Request */
-    icmp_pkt[24] = 0x12;
-    icmp_pkt[25] = 0x34;
-    ss_store_be16(icmp_pkt + 22, ss_inet_checksum(icmp_pkt + 20, 8));
-    prev_tx = env.tx_count;
-    ss_tun_stack_input(&st, icmp_pkt, sizeof(icmp_pkt), 1700);
-    CHECK(env.tx_count == prev_tx + 1);
-    CHECK(env.last_pkt[20] == 0); /* Echo Reply */
-    CHECK(ss_inet_checksum(env.last_pkt + 20, 8) == 0);
+static void test_tun_ipv6_tcp_udp_icmpv6(void) {
+    mock_tun_env_t env = {};
+    ss_tun_stack_t st;
+    ss_tun_callbacks_t cbs = {
+        .user_ctx = &env,
+        .write_ip = mock_write_ip,
+        .on_tcp_open = mock_on_tcp_open,
+        .on_tcp_data = mock_on_tcp_data,
+        .on_tcp_fin = mock_on_tcp_fin,
+        .on_tcp_close = mock_on_tcp_close,
+        .on_udp_packet = mock_on_udp,
+    };
+    CHECK(ss_tun_stack_init(&st, 1360, 60, 128, cbs) == SS_OK);
+
+    uint8_t cip6_b[16] = {0xfd, 0x00, 0x01, 0x98, 0x00, 0x18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint8_t rip6_b[16] = {0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11};
+    ss_tun_ip_t cip6 = ss_tun_ip_v6(cip6_b);
+    ss_tun_ip_t rip6 = ss_tun_ip_v6(rip6_b);
+
+    /* 1. IPv6 TCP handshake + data + reply */
+    uint8_t pkt[2048];
+    size_t n = build_tcp_pkt(pkt, &cip6, 51000, &rip6, 443, 9000, 0, 0x02, 65535, nullptr, 0);
+    ss_tun_stack_input(&st, pkt, n, 1000);
+    CHECK(env.active_tcb != nullptr && env.tx_count == 1);
+    CHECK((env.last_pkt[0] >> 4U) == 6U && env.last_pkt[6] == 6);
+    uint32_t srv_iss = ((uint32_t)env.last_pkt[44] << 24U) | ((uint32_t)env.last_pkt[45] << 16U) |
+                       ((uint32_t)env.last_pkt[46] << 8U)  | env.last_pkt[47];
+
+    n = build_tcp_pkt(pkt, &cip6, 51000, &rip6, 443, 9001, srv_iss + 1, 0x10, 65535, nullptr, 0);
+    ss_tun_stack_input(&st, pkt, n, 1010);
+    CHECK(env.active_tcb->state == TUN_TCP_ESTABLISHED);
+
+    n = build_tcp_pkt(pkt, &cip6, 51000, &rip6, 443, 9001, srv_iss + 1, 0x18, 65535, (const uint8_t *)"v6-hello", 8);
+    ss_tun_stack_input(&st, pkt, n, 1020);
+    CHECK(env.tcp_rx_len == 8 && memcmp(env.tcp_rx, "v6-hello", 8) == 0);
+
+    CHECK(ss_tun_tcp_send(env.active_tcb, (const uint8_t *)"v6-reply", 8, 1030) == SS_OK);
+    CHECK(env.last_pkt_len == 40 + 20 + 8 && memcmp(env.last_pkt + 60, "v6-reply", 8) == 0);
+
+    /* 2. IPv6 UDP send & parse */
+    ss_tun_send_udp(&st, &rip6, 53, &cip6, 42000, (const uint8_t *)"v6-dns", 6);
+    CHECK(env.last_pkt_len == 40 + 8 + 6 && env.last_pkt[6] == 17);
+    ss_tun_stack_input(&st, env.last_pkt, env.last_pkt_len, 1100);
+    CHECK(env.udp_src_ver == 6 && env.udp_rx_len == 6 && memcmp(env.udp_rx, "v6-dns", 6) == 0);
+
+    /* 3. ICMPv6 Echo Request (128) -> Echo Reply (129) */
+    uint8_t icmp6[48] = {};
+    icmp6[0] = 0x60;
+    ss_store_be16(icmp6 + 4, 8);
+    icmp6[6] = 58;
+    icmp6[7] = 64;
+    memcpy(icmp6 + 8, cip6_b, 16);
+    memcpy(icmp6 + 24, rip6_b, 16);
+    icmp6[40] = 128;
+    icmp6[44] = 0xAB;
+    icmp6[45] = 0xCD;
+    ss_store_be16(icmp6 + 42, ss_l4_checksum(&cip6, &rip6, 58, icmp6 + 40, 8));
+    size_t prev_tx = env.tx_count;
+    ss_tun_stack_input(&st, icmp6, sizeof(icmp6), 1200);
+    CHECK(env.tx_count == prev_tx + 1 && env.last_pkt_len == 48 && env.last_pkt[40] == 129);
 
     ss_tun_stack_free(&st);
 }
@@ -209,19 +287,18 @@ static void test_tun_tcp_udp_icmp(void) {
 static void test_client_config_and_sip022_codec(void) {
     static constexpr char cfg_json[] =
         "{"
-        "  \"server\": \"127.0.0.1\","
-        "  \"server_port\": 8388,"
+        "  \"server\": \"2001:db8::1\","
+        "  \"server_port\": 8389,"
         "  \"method\": \"2022-blake3-aes-256-gcm\","
         "  \"password\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\","
         "  \"socks5\": {\"enabled\": true, \"listen_addr\": \"127.0.0.1\", \"listen_port\": 1080},"
-        "  \"tun\": {\"enabled\": true, \"ipv4\": \"198.18.0.1\", \"peer_ipv4\": \"198.18.0.2\", \"mtu\": 1500}"
+        "  \"tun\": {\"enabled\": true, \"ipv6_enabled\": true, \"ipv6\": \"fd00:198:18::1\"}"
         "}";
     ss_client_config_t cfg = {};
     char err[256] = {};
     CHECK(ss_client_config_load_json(cfg_json, sizeof(cfg_json) - 1, &cfg, err, sizeof(err)) == SS_OK);
-    CHECK(cfg.tun_enabled && cfg.socks5_enabled && cfg.tun_mtu == 1500);
+    CHECK(cfg.tun_enabled && cfg.tun_ipv6_enabled && cfg.socks5_enabled && cfg.tun_mtu == 1360);
 
-    /* SIP022 client/server UDP encode/decode roundtrip across all 3 ciphers */
     ss_cipher_t cs[] = {
         SS_CIPHER_AES_128_GCM,
         SS_CIPHER_AES_256_GCM,
@@ -257,7 +334,8 @@ static void test_client_config_and_sip022_codec(void) {
 }
 
 int main(void) {
-    test_tun_tcp_udp_icmp();
+    test_tun_ipv4_ooo_zwp_reuse();
+    test_tun_ipv6_tcp_udp_icmpv6();
     test_client_config_and_sip022_codec();
     printf("test_tun_stack: ALL PASSED\n");
     return EXIT_SUCCESS;

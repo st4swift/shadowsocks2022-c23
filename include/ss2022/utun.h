@@ -8,29 +8,37 @@ typedef struct {
     int fd;
     char ifname[32];
     uint16_t mtu;
-    bool routes_installed;
+    bool routes_v4_installed;
+    bool routes_v6_installed;
     char orig_ifname[32];
-    char orig_gw[64];
+    char orig_gw4[64];
+    char orig_gw6[64];
     unsigned int orig_ifindex;
-    char server_ip[64];
+    char server_ip4[64];
+    char server_ip6[64];
     char bypass_cidrs[SS_MAX_BYPASS_CIDRS][48];
     size_t bypass_cidr_count;
 } ss_utun_t;
 
 [[nodiscard]] ss_err_t ss_utun_open(const char *requested_name, ss_utun_t *out);
 [[nodiscard]] ss_err_t ss_utun_configure(ss_utun_t *tun,
-                                         const char *local_ip,
-                                         const char *peer_ip,
-                                         const char *netmask,
+                                         const char *local_ip4,
+                                         const char *peer_ip4,
+                                         const char *netmask4,
+                                         const char *local_ip6,
+                                         uint8_t prefix6,
                                          uint16_t mtu);
 
-[[nodiscard]] ss_err_t ss_utun_detect_default_route(char *ifname_out, size_t ifname_cap,
+[[nodiscard]] ss_err_t ss_utun_detect_default_route(bool ipv6,
+                                                    char *ifname_out, size_t ifname_cap,
                                                     char *gw_out, size_t gw_cap,
                                                     unsigned int *ifindex_out);
 
 [[nodiscard]] ss_err_t ss_utun_setup_routes(ss_utun_t *tun,
                                             const char *server_ip,
-                                            const char *orig_gw,
+                                            const char *orig_gw4,
+                                            const char *orig_gw6,
+                                            bool enable_ipv6,
                                             const char (*bypass_cidrs)[48],
                                             size_t bypass_count);
 

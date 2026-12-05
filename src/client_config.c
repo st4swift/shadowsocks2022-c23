@@ -40,7 +40,9 @@ ss_err_t ss_client_config_load_json(const char *json_text, size_t json_len,
         .socks5_enabled = true,
         .socks5_port = 1080,
         .tun_enabled = true,
-        .tun_mtu = 1500,
+        .tun_ipv6_enabled = true,
+        .tun_ipv6_prefix = 64,
+        .tun_mtu = 1360,
         .tun_auto_route = true,
     };
     snprintf(out->socks5_addr, sizeof(out->socks5_addr), "127.0.0.1");
@@ -48,6 +50,7 @@ ss_err_t ss_client_config_load_json(const char *json_text, size_t json_len,
     snprintf(out->tun_ipv4, sizeof(out->tun_ipv4), "198.18.0.1");
     snprintf(out->tun_peer_ipv4, sizeof(out->tun_peer_ipv4), "198.18.0.2");
     snprintf(out->tun_netmask, sizeof(out->tun_netmask), "255.255.0.0");
+    snprintf(out->tun_ipv6, sizeof(out->tun_ipv6), "fd00:198:18::1");
     snprintf(out->tun_dns_server, sizeof(out->tun_dns_server), "1.1.1.1");
 
     ss_json_t *root = nullptr;
@@ -184,6 +187,24 @@ ss_err_t ss_client_config_load_json(const char *json_text, size_t json_len,
                 goto fail;
             }
             out->tun_enabled = j_en->b;
+        }
+        const ss_json_t *j_en6 = ss_json_obj_get(j_tun, "ipv6_enabled");
+        if (j_en6 != nullptr) {
+            if (j_en6->type != SS_JSON_BOOL) {
+                ccfg_err(err_buf, err_cap, "'tun.ipv6_enabled' must be boolean");
+                goto fail;
+            }
+            out->tun_ipv6_enabled = j_en6->b;
+        }
+        const ss_json_t *j_ip6 = ss_json_obj_get(j_tun, "ipv6");
+        if (j_ip6 != nullptr) {
+            struct in6_addr a6;
+            if (j_ip6->type != SS_JSON_STRING || j_ip6->str.len >= sizeof(out->tun_ipv6) ||
+                inet_pton(AF_INET6, j_ip6->str.ptr, &a6) != 1) {
+                ccfg_err(err_buf, err_cap, "invalid 'tun.ipv6'");
+                goto fail;
+            }
+            memcpy(out->tun_ipv6, j_ip6->str.ptr, j_ip6->str.len + 1);
         }
         const ss_json_t *j_name = ss_json_obj_get(j_tun, "name");
         if (j_name != nullptr) {

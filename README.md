@@ -252,7 +252,7 @@ sudo ss -tulpn | grep ss2022-server
 
 ## macOS 客户端（TUN 模式 + SOCKS5）
 
-`ss2022-client` 基于 **ISO C23**、macOS 原生 `kqueue` 事件循环、`utun` 内核虚拟网卡、Apple `CommonCrypto` 硬件 AES-GCM 与纯 C23 ChaCha20-Poly1305 / BLAKE3 / 用户态 IPv4+TCP+UDP+ICMP 协议栈实现。运行时**仅依赖 `/usr/lib/libSystem.B.dylib`**，无需安装任何 Homebrew 第三方库。
+`ss2022-client` 基于 **ISO C23**、macOS 原生 `kqueue` 事件循环、`utun` 内核虚拟网卡、Apple `CommonCrypto` 硬件 AES-GCM 与纯 C23 ChaCha20-Poly1305 / BLAKE3 / **用户态双栈 IPv4+IPv6 TCP/UDP/ICMP 协议栈**实现。运行时**仅依赖 `/usr/lib/libSystem.B.dylib`**，无需安装任何 Homebrew 第三方库。
 
 ### 编译与测试（macOS）
 
@@ -260,8 +260,8 @@ sudo ss -tulpn | grep ss2022-server
 # 编译 Apple Silicon (arm64) 与 Intel+Apple Silicon 通用二进制 (Universal)
 make macos-universal
 # 产物：
-#   dist/ss2022-client-macos-arm64      (123 KB)
-#   dist/ss2022-client-macos-universal  (235 KB, arm64 + x86_64)
+#   dist/ss2022-client-macos-arm64      (139 KB)
+#   dist/ss2022-client-macos-universal  (267 KB, arm64 + x86_64)
 
 # 运行严格 -std=c23 -Wall -Wextra -pedantic -Werror 检查、ASan/UBSan 单元测试与端到端 SOCKS5+TUN 测试
 make macos-test
@@ -269,7 +269,7 @@ make macos-test
 
 ### 运行 TUN 模式（全局透明代理）
 
-1. 复制并编辑配置文件（填入你的 Debian 13 服务端 IP、端口、加密套件与 Base64 PSK）：
+1. 复制并编辑配置文件（填入你的 Debian 13 服务端 IPv4/IPv6 地址、端口、加密套件与 Base64 PSK；TUN 默认 `mtu: 1360` 且同时接管 IPv4 与 IPv6 防止 Happy Eyeballs 绕过泄漏）：
 
 ```bash
 cp configs/client.macos.example.json configs/client.macos.json
@@ -277,7 +277,7 @@ cp configs/client.macos.example.json configs/client.macos.json
 ./dist/ss2022-client-macos-universal -c configs/client.macos.json -t
 ```
 
-2. 以 `sudo` 启动 TUN 模式（自动创建 `utun`、通过 `IP_BOUND_IF` 将出站隧道绑定至物理网卡彻底防止路由环路、下发 `0.0.0.0/1` 与 `128.0.0.0/1` 分裂默认路由，并在 `Ctrl+C` / `SIGTERM` 时自动恢复原路由）：
+2. 以 `sudo` 启动 TUN 模式（自动创建 `utun`、通过 `IP_BOUND_IF`/`IPV6_BOUND_IF` 将出站隧道绑定至物理网卡彻底防止路由环路、下发 IPv4 `0.0.0.0/1`+`128.0.0.0/1` 与 IPv6 `::/1`+`8000::/1` 分裂默认路由，并在 `Ctrl+C` / `SIGTERM` 时自动恢复原路由）：
 
 ```bash
 # 直接启动（同时开启 TUN 透明代理 + 本地 127.0.0.1:1080 SOCKS5 TCP/UDP 代理）

@@ -25,10 +25,13 @@ typedef struct {
     uint16_t socks5_port;
 
     bool tun_enabled;
+    bool tun_ipv6_enabled;
     char tun_name[32];
     char tun_ipv4[32];
     char tun_peer_ipv4[32];
     char tun_netmask[32];
+    char tun_ipv6[64];
+    uint8_t tun_ipv6_prefix;
     uint16_t tun_mtu;
     bool tun_auto_route;
     char tun_dns_server[32];

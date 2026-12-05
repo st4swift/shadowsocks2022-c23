@@ -116,7 +116,7 @@ struct ss_tunnel {
 struct ss_udp_flow {
     ss_client_ctx_t *cli;
     bool is_tun;
-    uint32_t tun_src_ip_be;
+    ss_tun_ip_t tun_src_ip;
     uint16_t tun_src_port;
     ss_tunnel_t *socks_owner;
 
@@ -258,7 +258,7 @@ static void tun_write_ip_cb(void *ctx, const uint8_t *pkt, size_t len) {
         if (len + 4 > sizeof(frame)) {
             return;
         }
-        uint32_t af = htonl(AF_INET);
+        uint32_t af = htonl(((pkt[0] >> 4U) == 6U) ? (uint32_t)AF_INET6 : (uint32_t)AF_INET);
         memcpy(frame, &af, 4);
         memcpy(frame + 4, pkt, len);
         (void)sendto(cli->tun_w.fd, frame, len + 4, 0,
@@ -535,7 +535,7 @@ static bool tunnel_local_can_accept_more(const ss_tunnel_t *t) {
         return ss_bytebuf_len(&t->to_local) < CLI_TCP_BUF_MAX;
     }
     if (t->owner_kind == TUNNEL_OWNER_TUN && t->tun_tcb != nullptr) {
-        return ss_tun_tcp_send_space(t->tun_tcb) >= 32'768;
+        return ss_tun_tcp_send_space(t->tun_tcb) >= SS_MAX_CHUNK_LEN;
     }
     return false;
 }
@@ -543,6 +543,7 @@ static bool tunnel_local_can_accept_more(const ss_tunnel_t *t) {
 static void tunnel_decrypt_s2c(ss_tunnel_t *t) {
     const ss_client_config_t *cfg = &t->cli->cfg;
     size_t salt_len = ss_cipher_salt_len(cfg->cipher);
+    bool blocked_by_local = false;
 
     while (!t->closed) {
         size_t avail = ss_bytebuf_len(&t->from_server);
@@ -589,6 +590,7 @@ static void tunnel_decrypt_s2c(ss_tunnel_t *t) {
         }
 
         if (!tunnel_local_can_accept_more(t)) {
+            blocked_by_local = true;
             break;
         }
 
@@ -628,6 +630,7 @@ static void tunnel_decrypt_s2c(ss_tunnel_t *t) {
             t->to_local.tail += t->s2c_pending_len;
         } else if (t->owner_kind == TUNNEL_OWNER_TUN && t->tun_tcb != nullptr) {
             if (ss_tun_tcp_send_space(t->tun_tcb) < t->s2c_pending_len) {
+                blocked_by_local = true;
                 break;
             }
             uint8_t *plain = malloc(t->s2c_pending_len);
@@ -655,7 +658,7 @@ static void tunnel_decrypt_s2c(ss_tunnel_t *t) {
     }
 
     if (!t->closed && t->remote_eof) {
-        if (ss_bytebuf_len(&t->from_server) > 0 && tunnel_local_can_accept_more(t)) {
+        if (!blocked_by_local && ss_bytebuf_len(&t->from_server) > 0) {
             tunnel_close(t);
             return;
         }
@@ -829,8 +832,19 @@ static void handle_tunnel_remote_event(ss_tunnel_t *t, int16_t filter, uint16_t 
 }
 
 /* --- SIP022 UDP Client Session Manager --- */
-static size_t udp_bucket_key(bool is_tun, uint32_t ip, uint16_t port, uintptr_t owner) {
-    uint64_t h = is_tun ? (((uint64_t)ip << 16U) ^ port) : ((uint64_t)owner ^ 0xA5A5A5A5ULL);
+static size_t udp_bucket_key(bool is_tun, const ss_tun_ip_t *ip, uint16_t port, uintptr_t owner) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    if (is_tun && ip != nullptr) {
+        h ^= ip->ver;
+        size_t len = (ip->ver == 6U) ? 16U : 4U;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= ip->bytes[i];
+            h *= 0x100000001B3ULL;
+        }
+        h ^= port;
+    } else {
+        h ^= ((uint64_t)owner ^ 0xA5A5A5A5ULL);
+    }
     h ^= h >> 33U;
     h *= 0xFF51AFD7ED558CCDULL;
     h ^= h >> 33U;
@@ -838,12 +852,13 @@ static size_t udp_bucket_key(bool is_tun, uint32_t ip, uint16_t port, uintptr_t 
 }
 
 static ss_udp_flow_t *udp_get_or_create(ss_client_ctx_t *cli, bool is_tun,
-                                        uint32_t src_ip_be, uint16_t src_port,
+                                        const ss_tun_ip_t *src_ip, uint16_t src_port,
                                         ss_tunnel_t *socks_owner) {
-    size_t b = udp_bucket_key(is_tun, src_ip_be, src_port, (uintptr_t)socks_owner);
+    size_t b = udp_bucket_key(is_tun, src_ip, src_port, (uintptr_t)socks_owner);
     for (ss_udp_flow_t *u = cli->udp_buckets[b]; u != nullptr; u = u->hash_next) {
         if (u->closed || u->is_tun != is_tun) continue;
-        if (is_tun && u->tun_src_ip_be == src_ip_be && u->tun_src_port == src_port) {
+        if (is_tun && src_ip != nullptr &&
+            u->tun_src_port == src_port && ss_tun_ip_eq(&u->tun_src_ip, src_ip)) {
             u->last_active_ms = ss_monotonic_ms();
             return u;
         }
@@ -877,7 +892,9 @@ static ss_udp_flow_t *udp_get_or_create(ss_client_ctx_t *cli, bool is_tun,
     }
     u->cli = cli;
     u->is_tun = is_tun;
-    u->tun_src_ip_be = src_ip_be;
+    if (is_tun && src_ip != nullptr) {
+        u->tun_src_ip = *src_ip;
+    }
     u->tun_src_port = src_port;
     u->socks_owner = socks_owner;
     u->last_active_ms = ss_monotonic_ms();
@@ -967,11 +984,17 @@ static void handle_udp_remote_event(ss_udp_flow_t *u) {
         u->last_active_ms = ss_monotonic_ms();
 
         if (u->is_tun) {
-            if (pkt.src.atyp == SS_ATYP_IPV4) {
+            if (pkt.src.atyp == SS_ATYP_IPV4 && u->tun_src_ip.ver == 4U) {
                 uint32_t src_ip_be = 0;
                 memcpy(&src_ip_be, pkt.src.ipv4, 4);
-                ss_tun_send_udp(&cli->tun_stack, src_ip_be, pkt.src.port,
-                                u->tun_src_ip_be, u->tun_src_port,
+                ss_tun_ip_t src = ss_tun_ip_v4(src_ip_be);
+                ss_tun_send_udp(&cli->tun_stack, &src, pkt.src.port,
+                                &u->tun_src_ip, u->tun_src_port,
+                                pkt.payload, pkt.payload_len);
+            } else if (pkt.src.atyp == SS_ATYP_IPV6 && u->tun_src_ip.ver == 6U) {
+                ss_tun_ip_t src = ss_tun_ip_v6(pkt.src.ipv6);
+                ss_tun_send_udp(&cli->tun_stack, &src, pkt.src.port,
+                                &u->tun_src_ip, u->tun_src_port,
                                 pkt.payload, pkt.payload_len);
             }
         } else if (u->socks_owner != nullptr && !u->socks_owner->closed &&
@@ -1000,7 +1023,7 @@ static void udp_flow_close(ss_udp_flow_t *u) {
     ss_client_ctx_t *cli = u->cli;
     kq_close_watcher(cli, &u->remote_w);
 
-    size_t b = udp_bucket_key(u->is_tun, u->tun_src_ip_be, u->tun_src_port, (uintptr_t)u->socks_owner);
+    size_t b = udp_bucket_key(u->is_tun, &u->tun_src_ip, u->tun_src_port, (uintptr_t)u->socks_owner);
     ss_udp_flow_t **pp = &cli->udp_buckets[b];
     while (*pp != nullptr) {
         if (*pp == u) {
@@ -1031,7 +1054,7 @@ static void free_dead_udp(ss_client_ctx_t *cli) {
 }
 
 /* --- TUN Stack Callbacks --- */
-static bool tun_on_tcp_open(void *ctx, ss_tun_tcp_t *tcb, uint32_t dst_ip_be, uint16_t dst_port) {
+static bool tun_on_tcp_open(void *ctx, ss_tun_tcp_t *tcb, const ss_tun_ip_t *dst_ip, uint16_t dst_port) {
     ss_client_ctx_t *cli = ctx;
     ss_tunnel_t *t = tunnel_alloc(cli, TUNNEL_OWNER_TUN);
     if (t == nullptr) {
@@ -1040,8 +1063,19 @@ static bool tun_on_tcp_open(void *ctx, ss_tun_tcp_t *tcb, uint32_t dst_ip_be, ui
     t->tun_tcb = tcb;
     tcb->app_ctx = t;
 
-    ss_addr_t target = {.atyp = SS_ATYP_IPV4, .port = dst_port};
-    memcpy(target.ipv4, &dst_ip_be, 4);
+    ss_addr_t target = {.port = dst_port};
+    if (dst_ip->ver == 4U) {
+        target.atyp = SS_ATYP_IPV4;
+        memcpy(target.ipv4, dst_ip->bytes, 4);
+    } else if (dst_ip->ver == 6U) {
+        target.atyp = SS_ATYP_IPV6;
+        memcpy(target.ipv6, dst_ip->bytes, 16);
+    } else {
+        t->tun_tcb = nullptr;
+        tcb->app_ctx = nullptr;
+        tunnel_close(t);
+        return false;
+    }
 
     if (tunnel_connect_server(t, &target) != SS_OK) {
         t->tun_tcb = nullptr;
@@ -1101,16 +1135,24 @@ static void tun_on_tcp_close(void *ctx, ss_tun_tcp_t *tcb) {
     tunnel_close(t);
 }
 
-static void tun_on_udp_packet(void *ctx, uint32_t src_ip_be, uint16_t src_port,
-                              uint32_t dst_ip_be, uint16_t dst_port,
+static void tun_on_udp_packet(void *ctx, const ss_tun_ip_t *src_ip, uint16_t src_port,
+                              const ss_tun_ip_t *dst_ip, uint16_t dst_port,
                               const uint8_t *payload, size_t payload_len) {
     ss_client_ctx_t *cli = ctx;
-    ss_udp_flow_t *u = udp_get_or_create(cli, true, src_ip_be, src_port, nullptr);
+    ss_udp_flow_t *u = udp_get_or_create(cli, true, src_ip, src_port, nullptr);
     if (u == nullptr) {
         return;
     }
-    ss_addr_t target = {.atyp = SS_ATYP_IPV4, .port = dst_port};
-    memcpy(target.ipv4, &dst_ip_be, 4);
+    ss_addr_t target = {.port = dst_port};
+    if (dst_ip->ver == 4U) {
+        target.atyp = SS_ATYP_IPV4;
+        memcpy(target.ipv4, dst_ip->bytes, 4);
+    } else if (dst_ip->ver == 6U) {
+        target.atyp = SS_ATYP_IPV6;
+        memcpy(target.ipv6, dst_ip->bytes, 16);
+    } else {
+        return;
+    }
     udp_flow_send(u, &target, payload, payload_len);
 }
 
@@ -1183,7 +1225,7 @@ static void handle_socks_udp_event(ss_tunnel_t *t) {
         t->socks_udp_peer_known = true;
         t->last_active_ms = ss_monotonic_ms();
 
-        ss_udp_flow_t *u = udp_get_or_create(t->cli, false, 0, 0, t);
+        ss_udp_flow_t *u = udp_get_or_create(t->cli, false, nullptr, 0, t);
         if (u != nullptr) {
             udp_flow_send(u, &target, payload, payload_len);
         }
@@ -1539,21 +1581,40 @@ ss_err_t ss_client_run(const ss_client_config_t *cfg, const ss_client_opts_t *op
             SS_LOGI("TUN test mode listening on unix dgram %s (mtu=%u)",
                     opts->tun_test_sock_path, (unsigned)cfg->tun_mtu);
         } else {
-            char orig_if[32] = {};
-            char orig_gw[64] = {};
-            unsigned int orig_idx = 0;
+            char orig_if4[32] = {};
+            char orig_gw4[64] = {};
+            unsigned int orig_idx4 = 0;
+            char orig_if6[32] = {};
+            char orig_gw6[64] = {};
+            unsigned int orig_idx6 = 0;
+
             if (cfg->bind_interface[0] != '\0') {
-                snprintf(orig_if, sizeof(orig_if), "%s", cfg->bind_interface);
-                orig_idx = if_nametoindex(orig_if);
-                (void)ss_utun_detect_default_route(nullptr, 0, orig_gw, sizeof(orig_gw), nullptr);
+                snprintf(orig_if4, sizeof(orig_if4), "%s", cfg->bind_interface);
+                orig_idx4 = if_nametoindex(orig_if4);
+                orig_idx6 = orig_idx4;
+                (void)ss_utun_detect_default_route(false, nullptr, 0, orig_gw4, sizeof(orig_gw4), nullptr);
+                (void)ss_utun_detect_default_route(true, nullptr, 0, orig_gw6, sizeof(orig_gw6), nullptr);
             } else {
-                (void)ss_utun_detect_default_route(orig_if, sizeof(orig_if),
-                                                   orig_gw, sizeof(orig_gw), &orig_idx);
+                (void)ss_utun_detect_default_route(false, orig_if4, sizeof(orig_if4),
+                                                   orig_gw4, sizeof(orig_gw4), &orig_idx4);
+                (void)ss_utun_detect_default_route(true, orig_if6, sizeof(orig_if6),
+                                                   orig_gw6, sizeof(orig_gw6), &orig_idx6);
             }
-            cli.bind_ifindex = orig_idx;
-            if (orig_if[0] != '\0') {
-                SS_LOGI("detected egress interface '%s' (index=%u, gw=%s) for anti-loop IP_BOUND_IF",
-                        orig_if, orig_idx, orig_gw[0] != '\0' ? orig_gw : "none");
+
+            if (cli.server_sa.ss_family == AF_INET6) {
+                cli.bind_ifindex = (orig_idx6 != 0) ? orig_idx6 : orig_idx4;
+            } else {
+                cli.bind_ifindex = (orig_idx4 != 0) ? orig_idx4 : orig_idx6;
+            }
+            const char *chosen_if = (cli.server_sa.ss_family == AF_INET6 && orig_if6[0] != '\0')
+                                        ? orig_if6
+                                        : orig_if4;
+            if (chosen_if[0] != '\0' || cli.bind_ifindex != 0) {
+                SS_LOGI("detected egress interface '%s' (index=%u, gw4=%s, gw6=%s) for anti-loop",
+                        chosen_if[0] != '\0' ? chosen_if : "?",
+                        cli.bind_ifindex,
+                        orig_gw4[0] != '\0' ? orig_gw4 : "none",
+                        orig_gw6[0] != '\0' ? orig_gw6 : "none");
             }
 
             err = ss_utun_open(cfg->tun_name, &cli.utun);
@@ -1561,12 +1622,15 @@ ss_err_t ss_client_run(const ss_client_config_t *cfg, const ss_client_opts_t *op
                 goto cleanup;
             }
             err = ss_utun_configure(&cli.utun, cfg->tun_ipv4, cfg->tun_peer_ipv4,
-                                    cfg->tun_netmask, cfg->tun_mtu);
+                                    cfg->tun_netmask,
+                                    cfg->tun_ipv6_enabled ? cfg->tun_ipv6 : nullptr,
+                                    cfg->tun_ipv6_prefix, cfg->tun_mtu);
             if (err != SS_OK) {
                 goto cleanup;
             }
             if (cfg->tun_auto_route) {
-                err = ss_utun_setup_routes(&cli.utun, cli.server_ip_str, orig_gw,
+                err = ss_utun_setup_routes(&cli.utun, cli.server_ip_str,
+                                           orig_gw4, orig_gw6, cfg->tun_ipv6_enabled,
                                            cfg->bypass_cidrs, cfg->bypass_cidr_count);
                 if (err != SS_OK) {
                     goto cleanup;
@@ -1576,8 +1640,9 @@ ss_err_t ss_client_run(const ss_client_config_t *cfg, const ss_client_opts_t *op
             cli.tun_active = true;
             cli.tun_w = (kq_watcher_t){.kind = KQ_IO_TUN, .fd = cli.utun.fd, .owner = &cli};
             kq_set_events(&cli, &cli.tun_w, true, false);
-            SS_LOGI("TUN active on %s (%s <-> %s, mtu=%u)",
-                    cli.utun.ifname, cfg->tun_ipv4, cfg->tun_peer_ipv4, (unsigned)cfg->tun_mtu);
+            SS_LOGI("TUN active on %s (v4=%s<->%s, v6=%s, mtu=%u)",
+                    cli.utun.ifname, cfg->tun_ipv4, cfg->tun_peer_ipv4,
+                    cfg->tun_ipv6_enabled ? cfg->tun_ipv6 : "off", (unsigned)cfg->tun_mtu);
         }
     }
 
