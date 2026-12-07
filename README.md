@@ -52,8 +52,8 @@ shadowsocks-c23/
 │   └── ss2022-server.service     # Debian 13 systemd 沙箱加固服务模板
 ├── scripts/
 │   ├── deploy-debian13.sh        # Debian 13 systemd 一键部署与卸载脚本
-│   └── run-macos-tun.sh          # macOS TUN 模式启动脚本（支持可选 DNS 接管与退出恢复）
-└── dist/                         # Debian 13 服务端 + macOS 客户端导出产物与 SHA256SUMS
+│  
+└── dist/                         # Debian 13 服务端 与 SHA256SUMS
 ```
 
 ---
